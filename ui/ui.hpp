@@ -313,6 +313,8 @@ struct SectionConfig {
 
 class Group;
 
+class Page;
+
 class Keybind : public Value<Binding> {
 public:
     Keybind() = default;
@@ -409,6 +411,8 @@ public:
     Item addCanvas(CanvasConfig config);
     Item addSeparator(bool accent = false);
     Tree addTree(TreeConfig config);
+    Item addLayoutPreview(Page& page, float height = 64.0f);
+    Value<std::string> addInputRow(TextInputConfig input, std::vector<ButtonConfig> buttons);
     Roster addRoster(std::vector<std::string> names);
     Item addSpacing(float height);
     Group& addCollapsible(CollapsibleConfig config);
@@ -436,8 +440,10 @@ public:
 
     Section& addSection(SectionConfig config);
     Section& addSection(std::string title);
+    void resetLayout();
 
 private:
+    friend class Group;
     std::shared_ptr<detail::PageData> data_;
 };
 
@@ -457,6 +463,7 @@ private:
 
 struct WindowConfig {
     std::string title = "window";
+    std::string id;
     std::string footerTitle;
     std::string footerText;
     ImTextureID footerImage = ImTextureID{};
@@ -476,6 +483,7 @@ struct WindowConfig {
     bool controls = false;
     bool animated = true;
     bool topmost = false;
+    bool tabStrip = true;
     float snap = 0.0f;
 };
 
@@ -502,6 +510,7 @@ public:
     void setTopmost(bool topmost);
     void setSnap(float distance);
     void recenter();
+    void resetLayout();
     void onClose(std::function<void()> callback);
 
     bool visible() const;
@@ -576,6 +585,9 @@ struct Theme {
     float shimmerSpeed = 1.0f;
     float gridStrength = 1.0f;
     float gradientDepth = 1.0f;
+    float scrollSpeed = 1.0f;
+    float edgeFade = 10.0f;
+    float tooltipDelay = 0.42f;
     int rowContrast = 4;
     bool animations = true;
     bool shimmer = true;

@@ -100,6 +100,12 @@ struct SectionData {
     bool visible = true;
     float height = -1.0f;
     float stretch = 0.0f;
+    int slot = -1;
+    int placed = -1;
+    int seen = -1;
+    ImVec2 shown = {0.0f, 0.0f};
+    ImVec2 layout = {0.0f, 0.0f};
+    float layoutWidth = 0.0f;
 };
 
 struct PageData {
@@ -115,6 +121,10 @@ struct PageData {
     float thumbTop = 0.0f;
     float thumbSize = 0.0f;
     float trail = 0.0f;
+    std::vector<int> order;
+    int drag = -1;
+    ImVec2 grab = {0.0f, 0.0f};
+    ImVec2 extent = {0.0f, 0.0f};
 };
 
 struct TabData {
@@ -152,6 +162,11 @@ struct WindowData {
     bool fadingOut = false;
     ImVec2 dragRaw = {0.0f, 0.0f};
     bool dragging = false;
+    bool settled = true;
+
+    bool card() const {
+        return implicitTab || !config.tabStrip;
+    }
 };
 
 struct Toast {
@@ -1565,6 +1580,47 @@ struct TextInputNode : Node {
     }
 };
 
+struct InputRowNode : Node {
+    std::shared_ptr<State<std::string>> state;
+    std::string buffer;
+    std::string synced;
+    std::string placeholder;
+    std::vector<ButtonConfig> buttons;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const float t = snap(f, 1.0f);
+        const float gap = snap(f, 7.0f);
+        const float each = snap(f, 46.0f);
+        const float row = (each + gap) * float(buttons.size());
+        if (synced != state->value) {
+            buffer = state->value;
+            synced = state->value;
+        }
+        const ImVec2 a(pos.x - t, pos.y + snap(f, 2.0f));
+        const ImVec2 b(pos.x + width + t - row, a.y + snap(f, 16.0f));
+        if (inputBox(f, "##row", a, b, buffer, placeholder, Icon::None, false)) {
+            synced = buffer;
+            state->assign(buffer);
+        }
+        float x = b.x + gap;
+        for (std::size_t i = 0; i < buttons.size(); ++i) {
+            const ImVec2 ba(x, a.y);
+            const ImVec2 bb(i + 1 == buttons.size() ? pos.x + width + t : x + each, b.y);
+            ImGui::PushID(int(i));
+            const Hit h = hit(f, "button", ba, bb);
+            const float hover = animate(f, ImGui::GetID("hover"), h.held ? -0.4f : h.hovered ? 1.0f : 0.0f, 0.08f);
+            ImGui::PopID();
+            drawButton(f, ba, bb, std::max(hover, 0.0f), !f.enabled);
+            textCentred(f, regularFont(f), ba.x, bb.x, ba.y + t, f.enabled ? th.buttonText : th.textDisabled, fit(regularFont(f), buttons[i].label, bb.x - ba.x - snap(f, 6.0f)));
+            if (h.clicked && buttons[i].onClick)
+                buttons[i].onClick();
+            x = bb.x + gap;
+        }
+        return snap(f, 19.0f);
+    }
+};
+
 struct ListNode : Node {
     std::shared_ptr<State<int>> state;
     std::vector<ListItem> items;
@@ -1607,7 +1663,7 @@ struct ListNode : Node {
         const float view = b.y - a.y - 2 * t;
         const float limit = std::max(content - view, 0.0f);
         if (f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b)) {
-            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f;
+            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f * theme(f).scrollSpeed;
             ImGui::GetIO().MouseWheel = 0.0f;
         }
         scroll = std::clamp(scroll, 0.0f, limit);
@@ -1679,7 +1735,7 @@ void drawSection(Frame& f, SectionData& section, ImVec2 pos, float width) {
     Frame local = f;
     if (section.height < 0.0f)
         local.alpha = 0.0f;
-    const bool card = f.window && f.window->implicitTab;
+    const bool card = f.window && f.window->card();
     if (!section.framed) {
         const float inset = snap(f, card ? 1.0f : 2.0f);
         section.height = drawGroup(local, *section.body, {pos.x + inset, pos.y}, width - 2 * inset);
@@ -1750,11 +1806,30 @@ void drawSection(Frame& f, SectionData& section, ImVec2 pos, float width) {
     section.height = contentTop - pos.y + bodyHeight + snap(f, card ? 3.0f : padding - 1.0f);
 }
 
+ImVec2 dragHandle(const Frame& f, const SectionData& section, ImVec2 pos, float width, ImVec2& end) {
+    const float t = snap(f, 1.0f);
+    if (!section.framed || section.fullWidth)
+        return end = pos;
+    if (!section.panes.empty()) {
+        float x = pos.x;
+        for (std::size_t i = 0; i < section.paneLabels.size(); ++i)
+            x += measure(regularFont(f), section.paneLabels[i].c_str()).x + snap(f, 16.0f) + (i == 0 ? 4 * t : 3 * t);
+        end = {pos.x + width, pos.y + snap(f, paneTabHeight)};
+        return {x, pos.y};
+    }
+    const float titleWidth = section.title.empty() ? snap(f, 40.0f) : measure(boldFont(f), section.title.c_str()).x;
+    end = {pos.x + snap(f, 12.0f) + titleWidth, pos.y + snap(f, 6.0f)};
+    return {pos.x, pos.y - snap(f, 8.0f)};
+}
+
 float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int columns, const std::vector<float>& weights) {
-    const bool card = f.window && f.window->implicitTab;
+    const bool card = f.window && f.window->card();
+    const bool movable = f.window && !f.window->card() && !f.window->panel && f.interactive && f.alpha > 0.5f;
+    const bool moving = f.lib->config.theme.animations && (!f.window || f.window->config.animated);
     const float gap = snap(f, theme(f).sectionGap);
     const float between = card ? snap(f, 5.0f) : gap;
     const float rise = snap(f, sectionTitleRoom);
+    const float t = snap(f, 1.0f);
     columns = std::max(columns, 1);
     const float usable = width - between * float(columns - 1);
     float weightSum = 0.0f;
@@ -1769,6 +1844,61 @@ float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int colu
         widths[std::size_t(i)] = i == columns - 1 ? pos.x + width - cursor : std::floor(usable * weight / weightSum + 0.5f);
         cursor += widths[std::size_t(i)] + between;
     }
+
+    const int total = int(page.data.size());
+    std::vector<int> order;
+    std::vector<char> taken(std::size_t(total), 0);
+    for (const int index : page.order)
+        if (index >= 0 && index < total && !taken[std::size_t(index)]) {
+            taken[std::size_t(index)] = 1;
+            order.push_back(index);
+        }
+    for (int i = 0; i < total; ++i)
+        if (!taken[std::size_t(i)])
+            order.push_back(i);
+    page.order = order;
+    if (page.drag >= total || (page.drag >= 0 && !movable))
+        page.drag = -1;
+
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    SectionData* dragged = page.drag >= 0 ? page.data[std::size_t(page.drag)].get() : nullptr;
+    int dropColumn = 0;
+    int dropBefore = -1;
+    if (dragged) {
+        dropColumn = columns - 1;
+        for (int c = 0; c < columns; ++c)
+            if (mouse.x < starts[std::size_t(c)] + widths[std::size_t(c)] + between * 0.5f) {
+                dropColumn = c;
+                break;
+            }
+        for (const int index : order) {
+            const SectionData& other = *page.data[std::size_t(index)];
+            if (&other == dragged || !other.visible || other.fullWidth || other.placed != dropColumn)
+                continue;
+            if (mouse.y - page.grab.y + snap(f, 10.0f) < other.shown.y + std::max(other.height, 0.0f) * 0.5f) {
+                dropBefore = index;
+                break;
+            }
+        }
+    }
+    std::vector<int> sequence;
+    for (const int index : order) {
+        if (dragged && index == page.drag)
+            continue;
+        if (dragged && index == dropBefore)
+            sequence.push_back(page.drag);
+        sequence.push_back(index);
+    }
+    if (dragged && dropBefore < 0)
+        sequence.push_back(page.drag);
+
+    struct Slot {
+        SectionData* section;
+        int index;
+        ImVec2 at;
+        float width;
+    };
+    std::vector<Slot> slots;
     std::vector<float> heights(std::size_t(columns), 0.0f);
     std::vector<float> natural(std::size_t(columns), 0.0f);
     std::vector<SectionData*> last(std::size_t(columns), nullptr);
@@ -1782,36 +1912,89 @@ float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int colu
         }
     };
     float base = pos.y;
-    for (const std::shared_ptr<SectionData>& section : page.data) {
+    for (const int index : sequence) {
+        SectionData* section = page.data[std::size_t(index)].get();
         if (!section->visible)
             continue;
         const float used = std::max(section->height, 0.0f);
         const float extra = card ? snap(f, 3.0f) : 0.0f;
-        const float lead = !section->framed ? 0.0f : section->panes.empty() ? rise + extra : rise - snap(f, 1.0f) + extra;
+        const float lead = !section->framed ? 0.0f : section->panes.empty() ? rise + extra : rise - t + extra;
         if (section->fullWidth) {
             const float tallest = *std::max_element(heights.begin(), heights.end());
             const float y = base + (section->framed || tallest <= 0.0f ? tallest : tallest - gap + snap(f, card ? 2.0f : 4.0f));
             level();
             section->stretch = 0.0f;
-            drawSection(f, *section, {pos.x, y + lead}, width);
+            section->placed = -1;
+            slots.push_back({section, index, {pos.x, y + lead}, width});
             base = y + lead + used + gap;
             std::fill(heights.begin(), heights.end(), 0.0f);
             continue;
         }
-        int column = section->column;
+        int column = section == dragged ? dropColumn : section->slot >= 0 ? std::min(section->slot, columns - 1) : section->column;
         if (column < 0 || column >= columns)
             column = int(std::min_element(heights.begin(), heights.end()) - heights.begin());
-        const std::size_t slot = std::size_t(column);
-        if (last[slot])
-            last[slot]->stretch = 0.0f;
-        drawSection(f, *section, {starts[slot], base + heights[slot] + lead}, widths[slot]);
-        heights[slot] += lead + used + section->stretch + gap;
-        natural[slot] += lead + used + gap;
-        last[slot] = section.get();
+        const std::size_t c = std::size_t(column);
+        if (last[c])
+            last[c]->stretch = 0.0f;
+        section->placed = column;
+        slots.push_back({section, index, {starts[c], base + heights[c] + lead}, widths[c]});
+        heights[c] += lead + used + section->stretch + gap;
+        natural[c] += lead + used + gap;
+        last[c] = section;
     }
-    const float total = base + *std::max_element(heights.begin(), heights.end()) - gap - pos.y;
+    const float extent = base + *std::max_element(heights.begin(), heights.end()) - gap - pos.y;
     level();
-    return total;
+    page.extent = {width, extent};
+
+    const float k = 1.0f - std::exp(-16.0f * f.lib->dt * std::max(theme(f).animationSpeed, 0.01f));
+    for (const Slot& slot : slots) {
+        SectionData& section = *slot.section;
+        section.layout = {slot.at.x - pos.x, slot.at.y - pos.y};
+        section.layoutWidth = slot.width;
+        if (&section == dragged) {
+            const float used = std::max(section.height, 0.0f) + section.stretch;
+            const ImVec2 a = slot.at;
+            const ImVec2 b(a.x + slot.width, a.y + used);
+            fill(f, a, b, {33.0f / 255.0f, 23.0f / 255.0f, 20.0f / 255.0f, 1.0f});
+            outline(f, a, b, {104.0f / 255.0f, 78.0f / 255.0f, 79.0f / 255.0f, 1.0f});
+            continue;
+        }
+        if (section.seen != f.lib->frame - 1 || !moving) {
+            section.shown = slot.at;
+        } else {
+            section.shown.x += (slot.at.x - section.shown.x) * k;
+            section.shown.y += (slot.at.y - section.shown.y) * k;
+            if (std::fabs(slot.at.x - section.shown.x) < 0.5f && std::fabs(slot.at.y - section.shown.y) < 0.5f)
+                section.shown = slot.at;
+        }
+        section.seen = f.lib->frame;
+        const ImVec2 at(std::floor(section.shown.x + 0.5f), std::floor(section.shown.y + 0.5f));
+        if (movable && !dragged && section.framed && !section.fullWidth) {
+            ImVec2 end;
+            const ImVec2 start = dragHandle(f, section, at, slot.width, end);
+            ImGui::PushID(&section);
+            const Hit h = hit(f, "move", start, end);
+            ImGui::PopID();
+            if (h.held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, snap(f, 4.0f))) {
+                page.drag = slot.index;
+                page.grab = {mouse.x - at.x, mouse.y - at.y};
+            }
+        }
+        drawSection(f, section, at, slot.width);
+    }
+    if (dragged) {
+        const ImVec2 at(std::floor(mouse.x - page.grab.x), std::floor(mouse.y - page.grab.y));
+        dragged->shown = at;
+        dragged->seen = f.lib->frame;
+        drawSection(f, *dragged, at, widths[std::size_t(dropColumn)]);
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            page.order = sequence;
+            for (const Slot& slot : slots)
+                slot.section->slot = slot.section->placed;
+            page.drag = -1;
+        }
+    }
+    return extent;
 }
 
 PageData* shownPage(WindowData& w) {
@@ -1838,16 +2021,16 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     if (!moving)
         w.visibility = target;
     else if (w.visibility < target)
-        w.visibility = std::min(w.visibility + lib.dt / 0.18f, target);
+        w.visibility = std::min(w.visibility + lib.dt * std::max(lib.config.theme.animationSpeed, 0.01f) / 0.175f, target);
     else
-        w.visibility = std::max(w.visibility - lib.dt / 0.14f, target);
+        w.visibility = std::max(w.visibility - lib.dt * std::max(lib.config.theme.animationSpeed, 0.01f) / 0.175f, target);
     if (w.visibility <= 0.0f)
         return;
-    f.alpha = w.visibility * w.config.opacity;
+    f.alpha = w.visibility * w.visibility * (3.0f - 2.0f * w.visibility) * w.config.opacity;
     f.interactive = w.config.visible;
 
     const float t = snap(f, 1.0f);
-    const bool tabbed = !w.panel && !w.implicitTab && !w.data.empty();
+    const bool tabbed = !w.panel && !w.card() && !w.data.empty();
     const float band = w.panel && w.config.title.empty() ? 4.0f : tabbed ? titleBand : titleBand - 1.0f;
     const float chromeTop = snap(f, band) + (tabbed ? 4 * t + snap(f, tabHeight) : 5 * t);
     PageData* page = w.panel ? nullptr : shownPage(w);
@@ -1860,17 +2043,24 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     }
     if (w.shownSize.x <= 0.0f)
         w.shownSize = wanted;
-    const float k = 1.0f - std::exp(-9.0f * lib.dt);
-    w.shownSize.x += (wanted.x - w.shownSize.x) * (moving ? k : 1.0f);
-    w.shownSize.y += (wanted.y - w.shownSize.y) * (moving ? k : 1.0f);
+    const bool smooth = moving && (w.config.autoHeight || w.card());
+    const float k = 1.0f - std::exp(-8.0f * lib.dt * std::max(lib.config.theme.animationSpeed, 0.01f));
+    w.shownSize.x += (wanted.x - w.shownSize.x) * (smooth ? k : 1.0f);
+    w.shownSize.y += (wanted.y - w.shownSize.y) * (smooth ? k : 1.0f);
+    if (std::fabs(wanted.x - w.shownSize.x) < 0.25f && std::fabs(wanted.y - w.shownSize.y) < 0.25f)
+        w.shownSize = wanted;
+    w.settled = std::fabs(wanted.x - w.shownSize.x) < 1.0f && std::fabs(wanted.y - w.shownSize.y) < 1.0f;
     const ImVec2 size(std::floor(w.shownSize.x + 0.5f), std::floor(w.shownSize.y + 0.5f));
+    const bool centred = !w.panel && w.config.autoHeight && w.config.position.x < 0.0f;
     if (!w.placed) {
-        w.position = w.config.position.x < 0.0f ? ImVec2(std::floor((io.DisplaySize.x - size.x) * 0.5f), std::floor((io.DisplaySize.y - size.y) * 0.5f)) : ImVec2(w.config.position.x, w.config.position.y);
+        w.position = centred ? ImVec2(std::floor(io.DisplaySize.x * 0.5f), std::floor(io.DisplaySize.y * 0.5f)) : w.config.position.x < 0.0f ? ImVec2(std::floor((io.DisplaySize.x - size.x) * 0.5f), std::floor((io.DisplaySize.y - size.y) * 0.5f)) : ImVec2(w.config.position.x, w.config.position.y);
         w.placed = true;
     }
     ImVec2 origin = w.position;
-    if (!w.panel && w.config.autoHeight && w.config.position.x < 0.0f)
-        origin = {std::floor(w.position.x + (snap(f, w.size.x) - size.x) * 0.5f), w.position.y};
+    if (centred)
+        origin = {std::floor(w.position.x - size.x * 0.5f), std::floor(w.position.y - size.y * 0.5f)};
+    if (!w.panel)
+        origin.y += std::floor(snap(f, 10.0f) * (1.0f - w.visibility) + 0.5f);
 
     char name[48];
     std::snprintf(name, sizeof name, "##ui%p", static_cast<void*>(&w));
@@ -2007,7 +2197,7 @@ void drawWindow(LibraryData& lib, WindowData& w) {
         top += snap(f, tabHeight);
     }
 
-    if (w.shownTab != w.selected->value && !w.fadingOut && tabbed)
+    if (w.shownTab != w.selected->value && !w.fadingOut && !w.panel && !w.data.empty())
         w.fadingOut = true;
     if (tabbed) {
         TabData& tab = *w.data[std::size_t(std::clamp(w.shownTab, 0, int(w.data.size()) - 1))];
@@ -2015,7 +2205,7 @@ void drawWindow(LibraryData& lib, WindowData& w) {
             w.fadingOut = true;
     }
     if (w.fadingOut) {
-        w.fade -= lib.dt * th.animationSpeed / 0.1f;
+        w.fade -= lib.dt * th.animationSpeed / (w.card() ? 0.2f : 0.1f);
         if (w.fade <= 0.0f || !moving) {
             w.fade = moving ? -0.6f : 1.0f;
             w.fadingOut = false;
@@ -2025,7 +2215,10 @@ void drawWindow(LibraryData& lib, WindowData& w) {
             page = shownPage(w);
         }
     } else if (w.fade < 1.0f) {
-        w.fade = moving ? std::min(w.fade + lib.dt * th.animationSpeed / 0.167f, 1.0f) : 1.0f;
+        if (w.card() && w.fade < 0.0f && !w.settled && moving)
+            w.fade = -0.6f;
+        else
+            w.fade = moving ? std::min(w.fade + lib.dt * th.animationSpeed / (w.card() ? 0.25f : 0.167f), 1.0f) : 1.0f;
     }
 
     if (subtabs) {
@@ -2087,11 +2280,11 @@ void drawWindow(LibraryData& lib, WindowData& w) {
         page->contentHeight = used + lead;
         ImGui::PopClipRect();
         if (!w.config.autoHeight && f.interactive && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(va, vb) && io.MouseWheel != 0.0f)
-            page->scrollTarget -= io.MouseWheel * snap(f, 45.0f);
+            page->scrollTarget -= io.MouseWheel * snap(f, 45.0f) * th.scrollSpeed;
         if (w.config.autoHeight)
             w.bodyHeight = used;
         if (limit > 0.0f && !w.config.autoHeight) {
-            const float fadeSize = snap(f, 10.0f);
+            const float fadeSize = snap(f, std::max(th.edgeFade, 0.0f));
             const Color clear = {th.page.r, th.page.g, th.page.b, 0.0f};
             const Color veil = {th.page.r, th.page.g, th.page.b, 0.7f};
             if (offset > 0.0f)
@@ -2341,7 +2534,7 @@ void drawTooltip(LibraryData& lib) {
     if (lib.tooltip.empty())
         return;
     lib.tooltipTime += lib.dt;
-    if (lib.tooltipTime < 0.42f) {
+    if (lib.tooltipTime < lib.config.theme.tooltipDelay) {
         lib.tooltip.clear();
         return;
     }
@@ -2349,7 +2542,7 @@ void drawTooltip(LibraryData& lib) {
     f.lib = &lib;
     f.scale = lib.config.scale;
     f.dl = ImGui::GetForegroundDrawList();
-    f.alpha = lib.config.theme.animations ? std::clamp((lib.tooltipTime - 0.42f) / 0.1f, 0.0f, 1.0f) : 1.0f;
+    f.alpha = lib.config.theme.animations ? std::clamp((lib.tooltipTime - lib.config.theme.tooltipDelay) / 0.1f, 0.0f, 1.0f) : 1.0f;
     const Theme& th = theme(f);
     const float t = snap(f, 1.0f);
     const std::vector<std::string> lines = wrap(regularFont(f), lib.tooltip, snap(f, 260.0f));
@@ -2462,7 +2655,7 @@ struct TreeNode : Node {
         const float view = b.y - a.y - 2 * t;
         const float limit = std::max(content - view, 0.0f);
         if (f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b)) {
-            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f;
+            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f * theme(f).scrollSpeed;
             ImGui::GetIO().MouseWheel = 0.0f;
         }
         scroll = std::clamp(scroll, 0.0f, limit);
@@ -3265,6 +3458,17 @@ Value<std::string> Group::addTextInput(TextInputConfig config) {
     return Value<std::string>(node->state);
 }
 
+Value<std::string> Group::addInputRow(TextInputConfig input, std::vector<ButtonConfig> buttons) {
+    auto node = makeNode<State<std::string>, InputRowNode>(*data_, input.label, input.enabled);
+    node->state = makeState<std::string>(node, input.value);
+    node->buffer = input.value;
+    node->synced = input.value;
+    node->placeholder = std::move(input.placeholder);
+    node->buttons = std::move(buttons);
+    persist(*data_, input.label.empty() ? node->placeholder : input.label, "text", node->state);
+    return Value<std::string>(node->state);
+}
+
 List Group::addList(ListConfig config) {
     auto node = makeNode<State<int>, ListNode>(*data_, std::string(), config.enabled);
     node->state = makeState<int>(node, config.selected);
@@ -3416,6 +3620,50 @@ std::vector<std::string> Tree::paths() const {
     return out;
 }
 
+struct LayoutPreviewNode : Node {
+    std::weak_ptr<PageData> page;
+    float height = 64.0f;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const ImVec2 a(pos.x - t, pos.y + snap(f, 2.0f));
+        const ImVec2 b(pos.x + width + t, a.y + snap(f, height));
+        drawListFrame(f, a, b);
+        const auto target = page.lock();
+        if (!target || target->extent.x <= 0.0f || target->extent.y <= 0.0f)
+            return b.y - pos.y + snap(f, 3.0f);
+        const float inner = snap(f, 4.0f);
+        const float scale = std::min((b.x - a.x - 2 * inner) / target->extent.x, (b.y - a.y - 2 * inner) / target->extent.y);
+        const float originX = std::floor(a.x + (b.x - a.x - target->extent.x * scale) * 0.5f);
+        const float originY = a.y + inner;
+        ImGui::PushClipRect({a.x + t, a.y + t}, {b.x - t, b.y - t}, true);
+        for (const auto& section : target->data) {
+            if (!section->visible || section->layoutWidth <= 0.0f || !section->framed)
+                continue;
+            const bool lifted = target->drag >= 0 && target->data[std::size_t(target->drag)] == section;
+            const ImVec2 sa(std::floor(originX + section->layout.x * scale), std::floor(originY + section->layout.y * scale));
+            const ImVec2 sb(std::floor(originX + (section->layout.x + section->layoutWidth) * scale), std::floor(originY + (section->layout.y + std::max(section->height, 0.0f) + section->stretch) * scale));
+            if (sb.x - sa.x < 3 * t || sb.y - sa.y < 3 * t)
+                continue;
+            fill(f, sa, sb, lifted ? mix(th.frameLine, accent, 0.5f) : th.frameLine);
+            fill(f, {sa.x + t, sa.y + t}, {sb.x - t, sb.y - t}, th.outline);
+            fillV(f, {sa.x + 2 * t, sa.y + 2 * t}, {sb.x - 2 * t, sb.y - 2 * t}, th.panelTop, th.panelBottom);
+            fill(f, {sa.x + t, sa.y + t}, {sb.x - t, sa.y + 2 * t}, lifted ? mix(accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f) : accent);
+        }
+        ImGui::PopClipRect();
+        return b.y - pos.y + snap(f, 3.0f);
+    }
+};
+
+Item Group::addLayoutPreview(Page& page, float height) {
+    auto node = makeNode<Flags, LayoutPreviewNode>(*data_, std::string(), true);
+    node->page = page.data_;
+    node->height = std::max(height, 16.0f);
+    return Item(node->flags);
+}
+
 Roster Group::addRoster(std::vector<std::string> names) {
     auto node = makeNode<Flags, RosterNode>(*data_, std::string(), true);
     node->names = std::move(names);
@@ -3481,6 +3729,65 @@ Section& Page::addSection(std::string title) {
     return addSection(std::move(config));
 }
 
+void persistPage(Registry& registry, const std::shared_ptr<PageData>& page) {
+    const std::weak_ptr<PageData> weak = page;
+    Persisted entry;
+    entry.key = uniqueKey(registry, joinPath(page->path, "@layout"));
+    entry.alive = [weak] { return !weak.expired(); };
+    entry.write = [weak](std::string& out) {
+        const auto locked = weak.lock();
+        out += '[';
+        if (locked)
+            for (std::size_t i = 0; i < locked->order.size(); ++i) {
+                const int index = locked->order[i];
+                out += i ? ", [" : "[";
+                writeJson(out, index);
+                out += ", ";
+                writeJson(out, index >= 0 && index < int(locked->data.size()) ? locked->data[std::size_t(index)]->slot : -1);
+                out += ']';
+            }
+        out += ']';
+    };
+    entry.read = [weak](const Json& json) {
+        const auto locked = weak.lock();
+        if (!locked || json.kind != Json::Kind::Array)
+            return false;
+        std::vector<int> order;
+        std::vector<int> slots(locked->data.size(), -1);
+        for (const Json& item : json.items) {
+            int index = -1;
+            int slot = -1;
+            if (item.kind != Json::Kind::Array || item.items.size() != 2 || !readJson(item.items[0], index) || !readJson(item.items[1], slot))
+                return false;
+            if (index < 0 || index >= int(locked->data.size()) || std::find(order.begin(), order.end(), index) != order.end())
+                continue;
+            order.push_back(index);
+            slots[std::size_t(index)] = std::clamp(slot, -1, 7);
+        }
+        locked->order = order;
+        for (std::size_t i = 0; i < locked->data.size(); ++i)
+            locked->data[i]->slot = slots[i];
+        locked->drag = -1;
+        return true;
+    };
+    entry.reset = [weak] {
+        if (const auto locked = weak.lock()) {
+            locked->order.clear();
+            for (const auto& section : locked->data)
+                section->slot = -1;
+            locked->drag = -1;
+        }
+    };
+    registry.persisted.push_back(std::move(entry));
+}
+
+void Page::resetLayout() {
+    data_->order.clear();
+    for (const auto& section : data_->data)
+        section->slot = -1;
+    data_->drag = -1;
+}
+
 Tab::Tab(std::shared_ptr<TabData> data) : data_(std::move(data)) {}
 
 Page& Tab::addSubtab(std::string label, Icon icon) {
@@ -3494,6 +3801,7 @@ Page& Tab::addSubtab(std::string label, Icon icon) {
     auto page = std::make_shared<PageData>();
     page->registry = data_->registry;
     page->path = joinPath(data_->path, label);
+    persistPage(*page->registry, page);
     page->label = std::move(label);
     page->icon = icon;
     data_->data.push_back(page);
@@ -3529,7 +3837,7 @@ void persistWindow(Registry& registry, const std::shared_ptr<WindowData>& window
     place.key = window->path + "/@position";
     place.alive = [weak] {
         const auto locked = weak.lock();
-        return locked && locked->config.draggable && !locked->implicitTab;
+        return locked && locked->config.draggable && locked->placed && !locked->card();
     };
     place.write = [weak](std::string& out) {
         const auto locked = weak.lock();
@@ -3660,6 +3968,16 @@ void Window::setSnap(float distance) {
 
 void Window::recenter() {
     data_->placed = false;
+}
+
+void Window::resetLayout() {
+    for (const auto& tab : data_->data)
+        for (const auto& page : tab->data) {
+            page->order.clear();
+            for (const auto& section : page->data)
+                section->slot = -1;
+            page->drag = -1;
+        }
 }
 
 void Window::onClose(std::function<void()> callback) {
@@ -3797,7 +4115,7 @@ Window& Library::createWindow(WindowConfig config) {
     window->selected->value = config.selectedTab;
     window->selected->initial = config.selectedTab;
     window->shownTab = config.selectedTab;
-    window->path = uniqueKey(*data_->registry, config.title.empty() ? std::string("window") : config.title);
+    window->path = uniqueKey(*data_->registry, !config.id.empty() ? config.id : config.title.empty() ? std::string("window") : config.title);
     window->config = std::move(config);
     persistWindow(*data_->registry, window);
     data_->data.push_back(window);
