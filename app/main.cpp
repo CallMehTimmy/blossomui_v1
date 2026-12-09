@@ -14,6 +14,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -138,6 +139,12 @@ std::string userName() {
         out += buffer[i] < 128 ? char(buffer[i]) : '?';
     return out;
 }
+
+struct ConfigStamp {
+    std::filesystem::file_time_type written;
+    std::uintmax_t size = 0;
+    bool valid = false;
+};
 
 struct Meta {
     std::string fallback = "default";
@@ -267,6 +274,8 @@ struct App {
     Meta meta;
     std::filesystem::path metaFile;
     std::vector<std::string> configNames;
+    std::map<std::string, ConfigStamp> stamps;
+    std::string user;
     ui::Value<float> startupProgress;
     ui::Value<float> signingProgress;
     ui::Value<float> loaderProgress;
@@ -277,6 +286,7 @@ struct App {
     float timer = 0.0f;
     float autosaveTimer = 0.0f;
     float refreshTimer = 0.0f;
+    bool wasBrowsing = false;
     int lastScale = -1;
     bool closing = false;
     int pingCount = 0;
@@ -299,11 +309,20 @@ struct App {
         const std::string keep = select.empty() ? selectedConfig() : select;
         configNames = library.listConfigs();
         std::vector<ui::ListItem> items;
+        const std::filesystem::path folder = std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(library.configDirectory().c_str())));
         for (const std::string& name : configNames) {
+            std::error_code error;
+            const std::filesystem::path file = folder / std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>((name + ".json").c_str())));
+            const auto written = std::filesystem::last_write_time(file, error);
+            const auto size = std::filesystem::file_size(file, error);
+            ConfigStamp& stamp = stamps[name];
+            if (stamp.written != written || stamp.size != size) {
+                stamp = {written, size, library.checkConfig(name)};
+            }
             std::string tag;
             if (name == meta.fallback)
                 tag = "DEFAULT";
-            else if (!library.checkConfig(name))
+            else if (!stamp.valid)
                 tag = "OOPS";
             else if (std::find(meta.shared.begin(), meta.shared.end(), name) != meta.shared.end())
                 tag = "SHARED";
@@ -932,7 +951,9 @@ void App::sync() {
     ui::WatermarkConfig& mark = library.watermark();
     mark.visible = live && s.watermark.get();
     mark.opacity = float(s.watermarkOpacity.get()) / 100.0f;
-    mark.fields = {userName()};
+    if (user.empty())
+        user = userName();
+    mark.fields = {user};
     if (s.showFps.get()) {
         char fps[32];
         std::snprintf(fps, sizeof fps, "%d fps", int(ImGui::GetIO().Framerate + 0.5f));
@@ -1028,10 +1049,12 @@ void App::step(float dt) {
         }
     }
     refreshTimer += dt;
-    if (refreshTimer > 2.0f) {
+    const bool browsing = stage == 5 && menu->visible() && menu->selectedTab().get() == settingsIndex && settingsTab->selectedSubtab().get() == 2;
+    if (browsing && (refreshTimer > 2.0f || !wasBrowsing)) {
         refreshTimer = 0.0f;
         refreshConfigs();
     }
+    wasBrowsing = browsing;
 }
 
 }

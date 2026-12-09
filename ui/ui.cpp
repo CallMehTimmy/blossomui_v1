@@ -72,6 +72,7 @@ struct Frame {
     float bleedLeft = 0.0f;
     float bleedRight = 0.0f;
     float bleedBottom = 0.0f;
+    float reveal = -1.0f;
 };
 
 struct Node {
@@ -764,8 +765,9 @@ struct PopupScope {
     Frame frame;
 };
 
-PopupScope beginPopup(const Frame& f, const char* id, ImVec2 pos, ImVec2 size) {
+PopupScope beginPopup(const Frame& f, const char* id, ImVec2 pos, ImVec2 size, bool sideways = false) {
     PopupScope scope;
+    const ImGuiID key = ImGui::GetID(id) + 0x9E3779B9u;
     ImGui::SetNextWindowPos(pos);
     ImGui::SetNextWindowSize(size);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
@@ -776,18 +778,41 @@ PopupScope beginPopup(const Frame& f, const char* id, ImVec2 pos, ImVec2 size) {
     scope.open = ImGui::BeginPopup(id, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(4);
-    if (scope.open) {
-        scope.frame = f;
-        scope.frame.dl = ImGui::GetWindowDrawList();
-        scope.frame.enabled = true;
-        const Theme& th = theme(f);
-        const float t = snap(f, 1.0f);
-        const ImVec2 b(pos.x + size.x, pos.y + size.y);
-        fill(scope.frame, pos, b, th.outline);
-        fill(scope.frame, {pos.x + t, pos.y + t}, {b.x - t, b.y - t}, th.frameLine);
-        fillV(scope.frame, {pos.x + 2 * t, pos.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.popup, th.panelBottom);
+    AnimSlot& slot = f.lib->anims[key];
+    if (!scope.open) {
+        slot.value = 0.0f;
+        slot.frame = f.lib->frame;
+        return scope;
+    }
+    if (slot.frame != f.lib->frame - 1)
+        slot.value = 0.0f;
+    slot.frame = f.lib->frame;
+    const Theme& th = theme(f);
+    const float speed = th.animations ? std::max(th.animationSpeed, 0.01f) : 1000.0f;
+    slot.value = std::min(slot.value + f.lib->dt * speed / (sideways ? 0.11f : 0.095f), 1.0f);
+    const float eased = 1.0f - (1.0f - slot.value) * (1.0f - slot.value) * (1.0f - slot.value);
+    scope.frame = f;
+    scope.frame.dl = ImGui::GetWindowDrawList();
+    scope.frame.enabled = true;
+    const float t = snap(f, 1.0f);
+    const ImVec2 b(pos.x + size.x, pos.y + size.y);
+    const ImVec2 reach(sideways ? std::floor(b.x - size.x * eased) : pos.x, sideways ? pos.y : pos.y);
+    const ImVec2 limit(sideways ? b.x : b.x, sideways ? b.y : std::ceil(pos.y + size.y * eased));
+    ImGui::PushClipRect(reach, limit, false);
+    fill(scope.frame, pos, b, th.outline);
+    fill(scope.frame, {pos.x + t, pos.y + t}, {b.x - t, b.y - t}, th.frameLine);
+    fillV(scope.frame, {pos.x + 2 * t, pos.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.popup, th.panelBottom);
+    if (eased < 1.0f) {
+        const ImVec2 edgeA = sideways ? ImVec2(reach.x, pos.y) : ImVec2(pos.x, limit.y - t);
+        const ImVec2 edgeB = sideways ? ImVec2(reach.x + t, b.y) : ImVec2(b.x, limit.y);
+        fill(scope.frame, edgeA, edgeB, th.outline);
     }
     return scope;
+}
+
+void endPopup() {
+    ImGui::PopClipRect();
+    ImGui::EndPopup();
 }
 
 struct LabelNode : Node {
@@ -1045,7 +1070,7 @@ struct SliderNode : Node {
         }
 
         const float target = range > 0.0 ? float((double(state->value) - double(low)) / range) : 0.0f;
-        const float shown = approach(f, ImGui::GetID("fill"), target, 28.0f);
+        const float shown = approach(f, ImGui::GetID("fill"), target, 35.0f);
         const float span = b.x - a.x;
         float from = a.x;
         float to = a.x + std::floor(span * shown + 0.001f);
@@ -1165,7 +1190,7 @@ struct DropdownNode : Node {
                 ImGui::PopID();
                 y += snap(f, listRowHeight);
             }
-            ImGui::EndPopup();
+            endPopup();
         }
         return snap(f, 21.0f);
     }
@@ -1257,7 +1282,7 @@ void colorPopup(const Frame& f, const char* id, ImVec2 anchor, State<Color>& sta
         next.a = alpha;
         state.assign(next);
     }
-    ImGui::EndPopup();
+    endPopup();
 }
 
 float swatchButton(const Frame& f, int index, float right, float y, State<Color>& state) {
@@ -1317,7 +1342,7 @@ float keyButton(const Frame& f, int index, float right, float y, const std::shar
             ImGui::PopID();
             ry += snap(f, listRowHeight);
         }
-        ImGui::EndPopup();
+        endPopup();
     }
     ImGui::PopID();
     return a.x - snap(f, 9.0f);
@@ -1368,6 +1393,7 @@ struct ToggleNode : Node {
     bool checkable = true;
     bool collapsed = false;
     float optionsHeight = 0.0f;
+    float childHeight = 0.0f;
 
     bool expanded() const {
         return children && !children->nodes.empty() && (checkable ? state->value && !collapsed : state->value);
@@ -1382,12 +1408,13 @@ struct ToggleNode : Node {
         const bool hasChildren = children && !children->nodes.empty();
 
         if (hasChildren) {
-            const ImVec2 size = iconSize(f, expanded() ? Icon::ChevronDown : Icon::ChevronRight);
+            const bool turned = approach(f, ImGui::GetID("open"), expanded() ? 1.0f : 0.0f, 0.0f) > 0.5f;
+            const ImVec2 size = iconSize(f, turned ? Icon::ChevronDown : Icon::ChevronRight);
             const ImVec2 a(right - snap(f, 15.0f), pos.y);
             const Hit h = checkable ? hit(f, "chevron", a, {right, pos.y + row}) : Hit{};
             if (h.clicked && state->value)
                 collapsed = !collapsed;
-            drawIcon(f, expanded() ? Icon::ChevronDown : Icon::ChevronRight, {std::floor(right - snap(f, 8.0f) - size.x * 0.5f), pos.y + snap(f, expanded() ? 6.0f : 3.0f)}, !f.enabled ? th.textDisabled : h.hovered ? th.text : th.textDim);
+            drawIcon(f, turned ? Icon::ChevronDown : Icon::ChevronRight, {std::floor(right - snap(f, 8.0f) - size.x * 0.5f), pos.y + snap(f, turned ? 6.0f : 3.0f)}, !f.enabled ? th.textDisabled : h.hovered ? th.text : th.textDim);
             right -= snap(f, 18.0f);
         }
         for (std::size_t i = 0; i < steppers.size(); ++i) {
@@ -1407,13 +1434,13 @@ struct ToggleNode : Node {
             if (h.clicked)
                 ImGui::OpenPopup("options");
             const ImVec2 popupSize(snap(f, 190.0f), optionsHeight + snap(f, 16.0f));
-            PopupScope popup = beginPopup(f, "options", {right - popupSize.x, pos.y + row + t}, popupSize);
+            PopupScope popup = beginPopup(f, "options", {right - popupSize.x, pos.y + row + t}, popupSize, true);
             if (popup.open) {
                 Frame inner = popup.frame;
                 if (optionsHeight <= 0.0f)
                     inner.alpha = 0.0f;
                 optionsHeight = drawGroup(inner, *options, {right - popupSize.x + snap(f, 8.0f), pos.y + row + t + snap(f, 8.0f)}, popupSize.x - snap(f, 16.0f));
-                ImGui::EndPopup();
+                endPopup();
             }
             right = a.x - snap(f, 4.0f);
         }
@@ -1454,17 +1481,24 @@ struct ToggleNode : Node {
         }
 
         float height = row;
-        if (expanded()) {
+        const float open = hasChildren ? approach(f, ImGui::GetID("open"), expanded() ? 1.0f : 0.0f, 14.5f) : 0.0f;
+        if (open > 0.0f) {
             const float indent = snap(f, 12.0f);
             Frame inner = f;
             inner.depth = f.depth + 1;
+            if (checkable && !state->value)
+                inner.alpha *= 0.29f;
+            const float shownBody = childHeight > 0.0f ? std::floor(childHeight * open + 0.5f) : 100000.0f;
+            ImGui::PushClipRect({pos.x - snap(f, 4.0f), pos.y + row}, {pos.x + width + snap(f, 4.0f), pos.y + row + shownBody}, true);
             const float body = drawGroup(inner, *children, {pos.x + indent, pos.y + row}, width - indent);
+            childHeight = body;
             const float lineX = pos.x + snap(f, 4.0f);
             const float lineTop = pos.y + snap(f, 14.0f);
             const float lineBottom = pos.y + row + body - snap(f, 7.0f);
-            fill(f, {lineX, lineTop}, {lineX + t, lineBottom}, th.frameLine);
-            fill(f, {lineX - t, lineBottom - t}, {lineX + 2 * t, lineBottom + 2 * t}, shade(th.frameLine, 1.5f));
-            height += body;
+            fill(inner, {lineX, lineTop}, {lineX + t, lineBottom}, th.frameLine);
+            fill(inner, {lineX - t, lineBottom - t}, {lineX + 2 * t, lineBottom + 2 * t}, shade(th.frameLine, 1.5f));
+            ImGui::PopClipRect();
+            height += std::floor(body * open + 0.5f);
         }
         return height;
     }
@@ -1664,8 +1698,9 @@ struct ListNode : Node {
         const float content = rowH * float(shown.size());
         const float view = b.y - a.y - 2 * t;
         const float limit = std::max(content - view, 0.0f);
-        if (f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b)) {
-            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f * theme(f).scrollSpeed;
+        const float wheel = ImGui::GetIO().MouseWheel;
+        if (f.interactive && f.enabled && wheel != 0.0f && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b) && ((wheel > 0.0f && scroll > 0.0f) || (wheel < 0.0f && scroll < limit))) {
+            scroll -= wheel * rowH * 2.0f * theme(f).scrollSpeed;
             ImGui::GetIO().MouseWheel = 0.0f;
         }
         scroll = std::clamp(scroll, 0.0f, limit);
@@ -1767,9 +1802,11 @@ void drawSection(Frame& f, SectionData& section, ImVec2 pos, float width) {
             const float inner = measure(regularFont(f), label.c_str()).x + snap(f, 16.0f);
             const float left = x + (i == 0 ? 2 * t : t);
             const float right = left + inner;
+            ImGui::PushID(&section);
             ImGui::PushID(i);
             const Hit h = hit(local, "pane", {x, pos.y}, {right + 2 * t, top});
             const float hover = animate(f, ImGui::GetID("hover"), h.hovered && !active ? 1.0f : 0.0f, 0.1f);
+            ImGui::PopID();
             ImGui::PopID();
             if (h.clicked)
                 section.pane->assign(i);
@@ -1949,8 +1986,23 @@ float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int colu
     page.extent = {width, extent};
 
     const float k = 1.0f - std::exp(-16.0f * f.lib->dt * std::max(theme(f).animationSpeed, 0.01f));
-    for (const Slot& slot : slots) {
+    std::vector<int> rank(slots.size(), 0);
+    if (f.reveal >= 0.0f)
+        for (std::size_t i = 0; i < slots.size(); ++i)
+            for (std::size_t j = 0; j < slots.size(); ++j)
+                if (slots[j].at.y < slots[i].at.y || (slots[j].at.y == slots[i].at.y && slots[j].at.x < slots[i].at.x))
+                    ++rank[i];
+    for (std::size_t n = 0; n < slots.size(); ++n) {
+        const Slot& slot = slots[n];
         SectionData& section = *slot.section;
+        Frame local = f;
+        float lift = 0.0f;
+        if (f.reveal >= 0.0f) {
+            const float delay = std::min(0.085f * float(rank[n]), 0.9f);
+            const float p = std::clamp((f.reveal - delay) / (1.0f - delay), 0.0f, 1.0f);
+            local.alpha *= p;
+            lift = std::floor(snap(f, 24.0f) * (1.0f - p) + 0.5f);
+        }
         section.layout = {slot.at.x - pos.x, slot.at.y - pos.y};
         section.layoutWidth = slot.width;
         if (&section == dragged) {
@@ -1973,16 +2025,16 @@ float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int colu
         const ImVec2 at(std::floor(section.shown.x + 0.5f), std::floor(section.shown.y + 0.5f));
         if (movable && !dragged && section.framed && !section.fullWidth) {
             ImVec2 end;
-            const ImVec2 start = dragHandle(f, section, at, slot.width, end);
+            const ImVec2 start = dragHandle(f, section, {at.x, at.y + lift}, slot.width, end);
             ImGui::PushID(&section);
-            const Hit h = hit(f, "move", start, end);
+            const Hit h = hit(local, "move", start, end);
             ImGui::PopID();
             if (h.held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, snap(f, 4.0f))) {
                 page.drag = slot.index;
                 page.grab = {mouse.x - at.x, mouse.y - at.y};
             }
         }
-        drawSection(f, section, at, slot.width);
+        drawSection(local, section, {at.x, at.y + lift}, slot.width);
     }
     if (dragged) {
         const ImVec2 at(std::floor(mouse.x - page.grab.x), std::floor(mouse.y - page.grab.y));
@@ -2266,7 +2318,10 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     const ImVec2 vb(ib.x, ib.y - (tabbed ? snap(f, 9.0f) : t));
     if (page) {
         Frame body = f;
-        body.alpha = f.alpha * std::clamp(w.fade, 0.0f, 1.0f);
+        if (moving && !w.card() && !w.fadingOut && w.fade >= 0.0f && w.fade < 1.0f)
+            body.reveal = w.fade;
+        else
+            body.alpha = f.alpha * std::clamp(w.fade, 0.0f, 1.0f);
         const float margin = snap(f, pageMargin);
         const float view = vb.y - va.y;
         const bool footer = tabbed && !w.config.footerTitle.empty();
@@ -2665,8 +2720,9 @@ struct TreeNode : Node {
         const float content = rowH * float(rows.size());
         const float view = b.y - a.y - 2 * t;
         const float limit = std::max(content - view, 0.0f);
-        if (f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b)) {
-            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f * theme(f).scrollSpeed;
+        const float wheel = ImGui::GetIO().MouseWheel;
+        if (f.interactive && f.enabled && wheel != 0.0f && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b) && ((wheel > 0.0f && scroll > 0.0f) || (wheel < 0.0f && scroll < limit))) {
+            scroll -= wheel * rowH * 2.0f * theme(f).scrollSpeed;
             ImGui::GetIO().MouseWheel = 0.0f;
         }
         scroll = std::clamp(scroll, 0.0f, limit);
