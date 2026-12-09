@@ -259,6 +259,51 @@ Color shade(const Color& c, float k) {
     return {std::min(c.r * k, 1.0f), std::min(c.g * k, 1.0f), std::min(c.b * k, 1.0f), c.a};
 }
 
+void toHsv(const Color& c, float& h, float& s, float& v) {
+    const float hi = std::max({c.r, c.g, c.b});
+    const float lo = std::min({c.r, c.g, c.b});
+    const float span = hi - lo;
+    v = hi;
+    s = hi > 0.0f ? span / hi : 0.0f;
+    if (span <= 0.0f)
+        h = 0.0f;
+    else if (hi == c.r)
+        h = (c.g - c.b) / span / 6.0f;
+    else if (hi == c.g)
+        h = ((c.b - c.r) / span + 2.0f) / 6.0f;
+    else
+        h = ((c.r - c.g) / span + 4.0f) / 6.0f;
+    h -= std::floor(h);
+}
+
+Color fromHsv(float h, float s, float v, float a) {
+    h = (h - std::floor(h)) * 6.0f;
+    const int sector = std::min(int(h), 5);
+    const float part = h - float(sector);
+    const float p = v * (1.0f - s);
+    const float q = v * (1.0f - s * part);
+    const float u = v * (1.0f - s * (1.0f - part));
+    switch (sector) {
+    case 0: return {v, u, p, a};
+    case 1: return {q, v, p, a};
+    case 2: return {p, v, u, a};
+    case 3: return {p, q, v, a};
+    case 4: return {u, p, v, a};
+    default: return {v, p, q, a};
+    }
+}
+
+Color tone(const Color& accent, float kr, float kg, float kb) {
+    constexpr Color reference = {0.878f, 0.431f, 0.239f, 1.0f};
+    float h0, s0, v0, ht, st, vt, ha, sa, va;
+    toHsv(reference, h0, s0, v0);
+    toHsv({std::min(reference.r * kr, 1.0f), std::min(reference.g * kg, 1.0f), std::min(reference.b * kb, 1.0f), 1.0f}, ht, st, vt);
+    toHsv(accent, ha, sa, va);
+    float turn = ht - h0;
+    turn -= std::floor(turn + 0.5f);
+    return fromHsv(ha + turn, std::clamp(sa * st / s0, 0.0f, 1.0f), std::clamp(va * vt / v0, 0.0f, 1.0f), accent.a);
+}
+
 Color grey(float v) {
     return {v / 255.0f, v / 255.0f, v / 255.0f, 1.0f};
 }
@@ -574,7 +619,7 @@ void accentLine(const Frame& f, ImVec2 a, float width, bool underline = false) {
         }
     }
     if (underline)
-        fill(f, {a.x, b.y}, {b.x, b.y + t}, {accent.r * 0.232f, accent.g * 0.136f, 0.0f, 1.0f});
+        fill(f, {a.x, b.y}, {b.x, b.y + t}, tone(accent, 0.232f, 0.136f, 0.0f));
 }
 
 void drawFrame(const Frame& f, ImVec2 a, ImVec2 b, float band, bool ruled) {
@@ -657,12 +702,12 @@ void drawButton(const Frame& f, ImVec2 a, ImVec2 b, float hover, bool disabled) 
 
 void drawAccentButton(const Frame& f, ImVec2 a, ImVec2 b, const Color& accent, float hover) {
     const float t = snap(f, 1.0f);
-    fill(f, {a.x - 3 * t, a.y - 2 * t}, {b.x + 3 * t, b.y + 2 * t}, {accent.r * 0.156f, accent.g * 0.136f, accent.b * 0.13f, 1.0f});
-    fill(f, {a.x - t, a.y}, {b.x + t, b.y}, {accent.r * 0.27f, accent.g * 0.11f, 0.0f, 1.0f});
+    fill(f, {a.x - 3 * t, a.y - 2 * t}, {b.x + 3 * t, b.y + 2 * t}, tone(accent, 0.156f, 0.136f, 0.13f));
+    fill(f, {a.x - t, a.y}, {b.x + t, b.y}, tone(accent, 0.27f, 0.11f, 0.0f));
     const float rows = (b.y - a.y) / 16.0f;
     for (int i = 0; i < 16; ++i) {
         const float* k = accentButtonRows[i];
-        const Color row = {std::min(accent.r * k[0], 1.0f), std::min(accent.g * k[1], 1.0f), std::min(accent.b * k[2], 1.0f), 1.0f};
+        const Color row = tone(accent, k[0], k[1], k[2]);
         fill(f, {a.x, std::floor(a.y + rows * float(i))}, {b.x, std::floor(a.y + rows * float(i + 1))}, mix(row, {1.0f, 1.0f, 1.0f, 1.0f}, 0.1f * hover));
     }
     fill(f, a, {a.x + t, b.y}, {0.0f, 0.0f, 0.0f, 0.22f});
@@ -1032,7 +1077,7 @@ struct ProgressNode : Node {
         fill(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, grey(10.0f));
         const float end = a.x + 2 * t + std::floor((b.x - a.x - 4 * t) * fraction + 0.001f);
         if (end > a.x + 2 * t)
-            fillH(f, {a.x + 2 * t, a.y + 2 * t}, {end, b.y - 2 * t}, {accent.r * 0.737f, accent.g * 0.691f, accent.b * 0.607f, 1.0f}, {std::min(accent.r * 1.098f, 1.0f), accent.g * 1.073f, accent.b * 0.77f, 1.0f});
+            fillH(f, {a.x + 2 * t, a.y + 2 * t}, {end, b.y - 2 * t}, tone(accent, 0.737f, 0.691f, 0.607f), tone(accent, 1.098f, 1.073f, 0.77f));
         return snap(f, 23.0f);
     }
 };
@@ -1122,13 +1167,13 @@ struct SliderNode : Node {
         fill(g, a, b, th.well);
         if (to > from) {
             if (!bar) {
-                const Color rim = {accent.r * 0.34f, accent.g * 0.27f, accent.b * 0.1f, 1.0f};
+                const Color rim = tone(accent, 0.34f, 0.27f, 0.1f);
                 fill(g, {from, a.y - t}, {to, a.y}, rim);
                 fill(g, {from, b.y}, {to, b.y + t}, rim);
             }
-            fillH(g, {from, a.y}, {to, b.y}, {accent.r * 0.665f, accent.g * 0.645f, accent.b * 0.475f, 1.0f}, {std::min(accent.r * 1.134f, 1.0f), accent.g * 1.073f, accent.b * 0.754f, 1.0f});
+            fillH(g, {from, a.y}, {to, b.y}, tone(accent, 0.665f, 0.645f, 0.475f), tone(accent, 1.134f, 1.073f, 0.754f));
             if (bar && to < b.x)
-                fill(g, {to, a.y}, {to + t, b.y}, {accent.r * 0.34f, 0.0f, 0.0f, 1.0f});
+                fill(g, {to, a.y}, {to + t, b.y}, tone(accent, 0.34f, 0.0f, 0.0f));
         }
         float height = bar ? 30.0f : 25.0f;
         if (bar) {
@@ -1505,9 +1550,9 @@ struct ToggleNode : Node {
                 Frame lit = f;
                 lit.alpha = f.alpha * on * (f.enabled ? 1.0f : 0.4f);
                 const Color top = mix(accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.06f + 0.1f * hover);
-                fill(lit, {a.x - t, a.y - t}, {b.x + t, b.y + t}, {accent.r * 0.18f, 0.0f, 0.0f, 1.0f});
+                fill(lit, {a.x - t, a.y - t}, {b.x + t, b.y + t}, tone(accent, 0.18f, 0.0f, 0.0f));
                 fill(lit, a, b, mix(shade(accent, 0.7f), grey(140.0f), 0.15f));
-                fillV(lit, {a.x + t, a.y + t}, {b.x - t, b.y - t}, top, {accent.r * 0.72f, accent.g * 0.7f, accent.b * 0.64f, 1.0f});
+                fillV(lit, {a.x + t, a.y + t}, {b.x - t, b.y - t}, top, tone(accent, 0.72f, 0.7f, 0.64f));
             }
         }
         const Color labelColor = !f.enabled ? th.textDisabled : f.depth > 0 ? th.textDim : th.text;
@@ -2048,8 +2093,8 @@ float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int colu
             const float used = std::max(section.height, 0.0f) + section.stretch;
             const ImVec2 a = slot.at;
             const ImVec2 b(a.x + slot.width, a.y + used);
-            fill(f, a, b, {33.0f / 255.0f, 23.0f / 255.0f, 20.0f / 255.0f, 1.0f});
-            outline(f, a, b, {104.0f / 255.0f, 78.0f / 255.0f, 79.0f / 255.0f, 1.0f});
+            fill(f, a, b, tone(accentOf(f), 33.0f / 224.0f, 23.0f / 110.0f, 20.0f / 61.0f));
+            outline(f, a, b, tone(accentOf(f), 104.0f / 224.0f, 78.0f / 110.0f, 79.0f / 61.0f));
             continue;
         }
         if (section.seen != f.lib->frame - 1 || !moving) {
