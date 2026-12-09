@@ -345,6 +345,7 @@ void plainText(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const c
     if (!end)
         end = begin + std::strlen(begin);
     const float t = snap(f, 1.0f);
+    const bool outlined = f.enabled && std::max({c.r, c.g, c.b}) >= 0.45f;
     const ImU32 dark = pack({0.0f, 0.0f, 0.0f, 1.0f}, f.alpha * c.a);
     const ImU32 lit = ink(f, c);
     bool patched = false;
@@ -372,10 +373,11 @@ void plainText(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const c
             run = p + 1;
         }
     };
-    for (int dx = -1; dx <= 1; ++dx)
-        for (int dy = -1; dy <= 1; ++dy)
-            if (dx != 0 || dy != 0)
-                stroke(float(dx) * t, float(dy) * t, dark);
+    if (outlined)
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (dx != 0 || dy != 0)
+                    stroke(float(dx) * t, float(dy) * t, dark);
     stroke(0.0f, 0.0f, lit);
 }
 
@@ -670,7 +672,7 @@ void drawField(const Frame& f, ImVec2 a, ImVec2 b, float hover, bool disabled) {
     const float t = snap(f, 1.0f);
     Frame g = f;
     if (disabled)
-        g.alpha = f.alpha * 0.42f;
+        g.alpha = f.alpha * 0.45f;
     const Color base = mix(th.field, shade(th.field, 1.04f), hover);
     const float lift = 1.0f + 0.27f * hover;
     fill(g, a, b, th.outline);
@@ -1005,7 +1007,7 @@ struct SliderNode : Node {
         const bool bar = style == SliderStyle::Bar;
         Frame g = f;
         if (!f.enabled)
-            g.alpha *= 0.42f;
+            g.alpha *= 0.45f;
         text(g, regularFont(f), {pos.x, pos.y + t}, th.textDim, state->label);
         if (!bar && !valueBelow)
             textRight(g, regularFont(f), pos.x + width, pos.y + t, th.text, print(state->value));
@@ -1076,7 +1078,7 @@ struct SliderNode : Node {
         }
         if (showRange) {
             const float rangeY = pos.y + snap(f, buttons ? 24.0f : 22.0f);
-            text(g, regularFont(f), {pos.x + inset + (buttons ? t : 0.0f), rangeY}, th.textDisabled, print(low));
+            text(g, regularFont(f), {pos.x + inset, rangeY}, th.textDisabled, print(low));
             textRight(g, regularFont(f), pos.x + width - inset, rangeY, th.textDisabled, print(high));
             height = buttons ? 38.0f : 36.0f;
         }
@@ -1265,7 +1267,7 @@ float swatchButton(const Frame& f, int index, float right, float y, State<Color>
     const Hit h = hit(f, "swatch", a, b);
     Color shown = state.value;
     if (!f.enabled)
-        shown = mix(shown, theme(f).panelBottom, 0.7f);
+        shown = mix(shown, theme(f).panelBottom, 0.45f);
     drawSwatch(f, a, b, shown);
     if (h.hovered)
         outline(f, a, b, {1.0f, 1.0f, 1.0f, 0.35f});
@@ -1567,7 +1569,7 @@ struct TextInputNode : Node {
         }
         Frame g = f;
         if (!f.enabled)
-            g.alpha *= 0.42f;
+            g.alpha *= 0.45f;
         const ImVec2 a(pos.x - snap(f, 1.0f), pos.y + room + snap(f, 2.0f));
         const ImVec2 b(pos.x + width + snap(f, 1.0f), a.y + snap(f, 16.0f));
         if (inputBox(g, "##input", a, b, buffer, placeholder, icon, password)) {
@@ -2165,15 +2167,15 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     if (tabbed) {
         const int count = int(w.data.size());
         w.selected->value = std::clamp(w.selected->value, 0, count - 1);
-        const float cell = (ib.x - ia.x + 2 * t) / float(count);
-        fill(f, {ia.x, top}, {ib.x, top + t}, th.frameLine);
+        const float cell = std::floor((ib.x - ia.x + 2 * t) / float(count));
+        fill(f, {ia.x - t, top}, {ib.x + t, top + t}, th.frameLine);
         fill(f, {ia.x, top + t}, {ib.x, top + 2 * t}, shade(th.frameFill, 0.9f));
         fill(f, {ia.x, top + 2 * t}, {ib.x, top + snap(f, tabHeight) - 2 * t}, shade(th.page, 0.86f));
-        fill(f, {ia.x, top + snap(f, tabHeight) - 2 * t}, {ib.x, top + snap(f, tabHeight) - t}, th.frameLine);
+        fill(f, {ia.x - t, top + snap(f, tabHeight) - 2 * t}, {ib.x + t, top + snap(f, tabHeight) - t}, th.frameLine);
         fill(f, {ia.x, top + snap(f, tabHeight) - t}, {ib.x, top + snap(f, tabHeight)}, th.outline);
         for (int i = 0; i < count; ++i) {
-            const float x0 = std::floor(ia.x - t + cell * float(i));
-            const float x1 = std::floor(ia.x - t + cell * float(i + 1));
+            const float x0 = ia.x - t + cell * float(i);
+            const float x1 = i == count - 1 ? ib.x + t : x0 + cell;
             const bool active = w.selected->value == i;
             ImGui::PushID(i);
             const Hit h = hit(f, "tab", {x0 + t, top}, {x1, top + snap(f, tabHeight)});
@@ -2184,7 +2186,14 @@ void drawWindow(LibraryData& lib, WindowData& w) {
             if (i < count - 1)
                 fill(f, {x1 - t, top + t}, {x1, top + snap(f, tabHeight) - 2 * t}, th.frameLine);
             if (active) {
-                fill(f, {std::max(x0, ia.x - t) , top}, {x1 - t, top + snap(f, tabHeight)}, th.outline);
+                fill(f, {std::max(x0 - 2 * t, ia.x - 2 * t), top - 3 * t}, {std::min(x1 + t, ib.x + 2 * t), top}, th.outline);
+                fill(f, {std::max(x0 - t, ia.x - 2 * t), top - 2 * t}, {std::min(x1, ib.x + 2 * t), top}, th.frameLine);
+                fill(f, {std::max(x0, ia.x - t), top - t}, {x1 - t, top}, th.outline);
+                if (i == count - 1) {
+                    fill(f, {ib.x + t, top - 2 * t}, {ib.x + 2 * t, top}, th.frameLine);
+                    fill(f, {ib.x, top - t}, {ib.x + t, top}, th.outline);
+                }
+                fill(f, {std::max(x0, ia.x - t), top}, {i == count - 1 ? x1 : x1 - t, top + snap(f, tabHeight)}, th.outline);
                 fill(f, {std::max(x0 + t, ia.x), top}, {x1 - 2 * t, top + snap(f, tabHeight)}, th.page);
                 accentLine(f, {std::max(x0 + t, ia.x), top}, x1 - 2 * t - std::max(x0 + t, ia.x), true);
             } else if (hover > 0.0f) {
@@ -2233,9 +2242,11 @@ void drawWindow(LibraryData& lib, WindowData& w) {
             const ImVec2 glyph = iconSize(f, sub.icon);
             const float labelWidth = measure(font, sub.label.c_str()).x;
             const float group = labelWidth + (sub.icon != Icon::None ? glyph.x + snap(f, 5.0f) : 0.0f);
-            const float x = std::floor(left + cell * (float(i) + 0.5f) - group * 0.5f);
+            const float cellLeft = std::floor(left + cell * float(i));
+            const float cellRight = std::floor(left + cell * float(i + 1));
+            const float x = cellLeft + std::floor((cellRight - cellLeft - group) * 0.5f);
             ImGui::PushID(1000 + i);
-            const Hit h = hit(f, "subtab", {std::floor(left + cell * float(i)), top}, {std::floor(left + cell * float(i + 1)), top + snap(f, subtabHeight)});
+            const Hit h = hit(f, "subtab", {cellLeft, top}, {cellRight, top + snap(f, subtabHeight)});
             const float hover = animate(f, ImGui::GetID("hover"), h.hovered ? 1.0f : 0.0f, 0.1f);
             ImGui::PopID();
             if (h.clicked)

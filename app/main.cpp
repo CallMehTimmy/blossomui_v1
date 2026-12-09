@@ -590,7 +590,7 @@ void App::buildControls(ui::Window& window) {
     texts.addTextInput({.placeholder = "find something nya...", .icon = ui::Icon::Search});
     texts.addTextInput({.value = "120"});
     texts.addTextInput({.label = "locked field", .value = "e", .enabled = false});
-    texts.addList({.items = {{"first entry", "DEFAULT"}, {"second entry", ""}, {"third entry", "NEW"}, {"this one is new :3", ""}, {"fifth entry", ""}, {"sixth entry", ""}, {"seventh entry", ""}}, .selected = 0, .visibleRows = 4});
+    texts.addList({.items = {{"first entry", "DEFAULT"}, {"second entry", ""}, {"third entry", "NEW"}, {"this one is new :3", ""}, {"fifth entry", ""}}, .selected = 0, .visibleRows = 4});
 }
 
 void App::buildOtherTabs(ui::Window& window) {
