@@ -295,13 +295,7 @@ Color fromHsv(float h, float s, float v, float a) {
 
 Color tone(const Color& accent, float kr, float kg, float kb) {
     constexpr Color reference = {0.878f, 0.431f, 0.239f, 1.0f};
-    float h0, s0, v0, ht, st, vt, ha, sa, va;
-    toHsv(reference, h0, s0, v0);
-    toHsv({std::min(reference.r * kr, 1.0f), std::min(reference.g * kg, 1.0f), std::min(reference.b * kb, 1.0f), 1.0f}, ht, st, vt);
-    toHsv(accent, ha, sa, va);
-    float turn = ht - h0;
-    turn -= std::floor(turn + 0.5f);
-    return fromHsv(ha + turn, std::clamp(sa * st / s0, 0.0f, 1.0f), std::clamp(va * vt / v0, 0.0f, 1.0f), accent.a);
+    return retint({std::min(reference.r * kr, 1.0f), std::min(reference.g * kg, 1.0f), std::min(reference.b * kb, 1.0f), accent.a}, reference, accent);
 }
 
 Color grey(float v) {
@@ -3705,6 +3699,18 @@ Item Group::addImage(ImageConfig config) {
     auto node = makeNode<Flags, ImageNode>(*data_, config.title, true);
     node->config = std::move(config);
     return Item(node->flags);
+}
+
+Color retint(const Color& designed, const Color& designedFor, const Color& accent) {
+    float h0, s0, v0, ht, st, vt, ha, sa, va;
+    toHsv(designedFor, h0, s0, v0);
+    toHsv(designed, ht, st, vt);
+    toHsv(accent, ha, sa, va);
+    float turn = ht - h0;
+    turn -= std::floor(turn + 0.5f);
+    const float s = s0 > 0.0f ? std::clamp(sa * st / s0, 0.0f, 1.0f) : st;
+    const float v = v0 > 0.0f ? std::clamp(va * vt / v0, 0.0f, 1.0f) : vt;
+    return fromHsv(ha + turn, s, v, designed.a);
 }
 
 ImDrawList* Canvas::drawList() const {

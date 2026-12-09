@@ -79,7 +79,7 @@ uint32_t rgba(int r, int g, int b) {
     return 0xFF000000u | (uint32_t(b) << 16) | (uint32_t(g) << 8) | uint32_t(r);
 }
 
-ImTextureID gameIcon() {
+std::vector<uint32_t> gameIconPixels(const ui::Color& accent) {
     static const char* const rows[] = {
         "....kkkk....",
         "...kttttk...",
@@ -94,21 +94,71 @@ ImTextureID gameIcon() {
         "..kssbdbssk.",
         "...kkkkkkk..",
     };
+    const ui::Color designedFor{224.0f / 255.0f, 110.0f / 255.0f, 61.0f / 255.0f, 1.0f};
+    const auto paint = [&](int r, int g, int b) {
+        const ui::Color c = ui::retint({float(r) / 255.0f, float(g) / 255.0f, float(b) / 255.0f, 1.0f}, designedFor, accent);
+        return rgba(int(c.r * 255.0f + 0.5f), int(c.g * 255.0f + 0.5f), int(c.b * 255.0f + 0.5f));
+    };
+    const uint32_t outline = paint(40, 18, 8), tie = paint(150, 75, 38), body = paint(224, 110, 61), light = paint(252, 178, 120), dark = paint(165, 72, 34), sign = paint(255, 236, 200), back = paint(30, 20, 16);
     std::vector<uint32_t> pixels;
     for (const char* row : rows)
         for (int x = 0; x < 12; ++x) {
             switch (row[x]) {
-            case 'k': pixels.push_back(rgba(40, 18, 8)); break;
-            case 't': pixels.push_back(rgba(150, 75, 38)); break;
-            case 'b': pixels.push_back(rgba(224, 110, 61)); break;
-            case 'h': pixels.push_back(rgba(252, 178, 120)); break;
-            case 's': pixels.push_back(rgba(165, 72, 34)); break;
-            case 'd': pixels.push_back(rgba(255, 236, 200)); break;
-            default: pixels.push_back(rgba(30, 20, 16)); break;
+            case 'k': pixels.push_back(outline); break;
+            case 't': pixels.push_back(tie); break;
+            case 'b': pixels.push_back(body); break;
+            case 'h': pixels.push_back(light); break;
+            case 's': pixels.push_back(dark); break;
+            case 'd': pixels.push_back(sign); break;
+            default: pixels.push_back(back); break;
             }
         }
-    return makeTexture(pixels, 12, 12);
+    return pixels;
 }
+
+struct AccentIcon {
+    ID3D11Texture2D* texture = nullptr;
+    ID3D11ShaderResourceView* view = nullptr;
+    ui::Color painted{-1.0f, -1.0f, -1.0f, -1.0f};
+
+    AccentIcon() = default;
+    AccentIcon(const AccentIcon&) = delete;
+    AccentIcon& operator=(const AccentIcon&) = delete;
+    ~AccentIcon() {
+        if (view)
+            view->Release();
+        if (texture)
+            texture->Release();
+    }
+
+    ImTextureID id(const ui::Color& accent) {
+        if (!texture && device) {
+            const std::vector<uint32_t> pixels = gameIconPixels(accent);
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = 12;
+            desc.Height = 12;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA data{pixels.data(), 12 * 4, 0};
+            if (SUCCEEDED(device->CreateTexture2D(&desc, &data, &texture)))
+                device->CreateShaderResourceView(texture, nullptr, &view);
+            painted = accent;
+        }
+        return reinterpret_cast<ImTextureID>(view);
+    }
+
+    void follow(const ui::Color& accent) {
+        if (!texture || !context || accent == painted)
+            return;
+        const std::vector<uint32_t> pixels = gameIconPixels(accent);
+        context->UpdateSubresource(texture, 0, nullptr, pixels.data(), 12 * 4, 0);
+        painted = accent;
+    }
+};
 
 ImTextureID noiseTexture(int width, int height, uint32_t seed, uint32_t tint) {
     std::vector<uint32_t> pixels(std::size_t(width * height));
@@ -492,6 +542,7 @@ struct App {
     int settingsIndex = 0;
     Settings s;
     EspPreview preview;
+    AccentIcon gameIcon;
     Meta meta;
     std::filesystem::path metaFile;
     std::vector<std::string> configNames;
@@ -634,7 +685,7 @@ void App::buildCard() {
 
     ui::Tab& loader = card->addTab("loader");
     ui::Section& games = loader.addSection({.title = "games", .column = 0});
-    games.addList({.items = {{"rob run", "undetected", gameIcon()}}, .selected = 0, .visibleRows = 6, .rowHeight = 19.0f, .framed = false});
+    games.addList({.items = {{"rob run", "undetected", gameIcon.id(library.theme().accent)}}, .selected = 0, .visibleRows = 6, .rowHeight = 19.0f, .framed = false});
     ui::Section& details = loader.addSection({.title = "details", .column = 1});
     details.addLabel({.text = "rob run", .value = "build 1.0.0", .dim = false, .bold = true, .valueDim = true});
     details.addLabel({.text = "status", .value = "undetected", .compact = true});
@@ -1224,6 +1275,7 @@ void App::sync() {
     menu->setTitleWave(s.wiggle.get());
     menu->setColumns(s.columns.get());
     library.setNotificationHandle(live && menu->visible() && menu->selectedTab().get() == settingsIndex && settingsTab->selectedSubtab().get() == 0);
+    gameIcon.follow(th.accent);
 }
 
 void App::step(float dt) {
