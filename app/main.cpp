@@ -255,8 +255,8 @@ struct Preset {
 };
 
 const Preset presets[] = {
-    {"Default", {0.878f, 0.431f, 0.239f, 1.0f}, {0.114f, 0.114f, 0.114f, 1.0f}, {0.067f, 0.067f, 0.067f, 1.0f}, {0.090f, 0.086f, 0.090f, 1.0f}, {0.047f, 0.043f, 0.051f, 1.0f}},
-    {"Blossom", {0.937f, 0.478f, 0.647f, 1.0f}, {0.122f, 0.106f, 0.114f, 1.0f}, {0.071f, 0.063f, 0.067f, 1.0f}, {0.098f, 0.086f, 0.094f, 1.0f}, {0.051f, 0.043f, 0.051f, 1.0f}},
+    {"Blossom", {0.910f, 0.388f, 0.561f, 1.0f}, {0.122f, 0.106f, 0.114f, 1.0f}, {0.071f, 0.063f, 0.067f, 1.0f}, {0.098f, 0.086f, 0.094f, 1.0f}, {0.051f, 0.043f, 0.051f, 1.0f}},
+    {"Classic", {0.878f, 0.431f, 0.239f, 1.0f}, {0.114f, 0.114f, 0.114f, 1.0f}, {0.067f, 0.067f, 0.067f, 1.0f}, {0.090f, 0.086f, 0.090f, 1.0f}, {0.047f, 0.043f, 0.051f, 1.0f}},
     {"Midnight", {0.388f, 0.553f, 0.957f, 1.0f}, {0.098f, 0.106f, 0.129f, 1.0f}, {0.055f, 0.059f, 0.078f, 1.0f}, {0.078f, 0.082f, 0.106f, 1.0f}, {0.039f, 0.043f, 0.059f, 1.0f}},
     {"Mint", {0.380f, 0.839f, 0.616f, 1.0f}, {0.102f, 0.118f, 0.110f, 1.0f}, {0.059f, 0.071f, 0.063f, 1.0f}, {0.082f, 0.098f, 0.090f, 1.0f}, {0.039f, 0.051f, 0.047f, 1.0f}},
 };
@@ -718,7 +718,7 @@ void App::buildSettings(ui::Window& window) {
     win.addButton({.label = "put the window back", .onClick = [this] { menu->recenter(); }});
 
     ui::Section& look = menuPage.addSection({.title = "theme", .column = 1});
-    s.preset = look.addDropdown({.label = "preset", .items = {"Default", "Blossom", "Midnight", "Mint"}, .selected = 0});
+    s.preset = look.addDropdown({.label = "preset", .items = {"Blossom", "Classic", "Midnight", "Mint"}, .selected = 0});
     s.preset.onChange([this](const int& index) { applyPreset(index); });
     s.themeName = look.addInputRow({.value = "my_blossom_theme", .placeholder = "theme name"},
                                    {{.label = "load", .onClick = [this] {
@@ -740,10 +740,11 @@ void App::buildSettings(ui::Window& window) {
                                          toast(2, "", "theme reset");
                                      }}});
     const ui::Theme defaults;
-    s.tree = look.addTree({.items = {{.label = "window", .children = {{.label = "Window", .color = defaults.frameFill}, {.label = "Page", .color = defaults.page}, {.label = "Panel", .color = defaults.panelTop}, {.label = "Well", .color = defaults.well}, {.label = "Popup", .color = defaults.popup}}, .open = true},
+    const Preset& blossom = presets[0];
+    s.tree = look.addTree({.items = {{.label = "window", .children = {{.label = "Window", .color = blossom.window}, {.label = "Page", .color = blossom.page}, {.label = "Panel", .color = blossom.panel}, {.label = "Well", .color = blossom.well}, {.label = "Popup", .color = blossom.panel}}, .open = true},
                                      {.label = "lines", .children = {{.label = "Edge", .color = defaults.frameEdge}, {.label = "Line", .color = defaults.frameLine}, {.label = "Outline", .color = defaults.outline}}},
                                      {.label = "text", .children = {{.label = "Text", .color = defaults.text}, {.label = "Dim", .color = defaults.textDim}, {.label = "Disabled", .color = defaults.textDisabled}, {.label = "Buttons", .color = defaults.buttonText}}},
-                                     {.label = "accent", .children = {{.label = "Accent", .color = defaults.accent}}},
+                                     {.label = "accent", .children = {{.label = "Accent", .color = blossom.accent}}},
                                      {.label = "controls", .children = {{.label = "Control", .color = defaults.control}, {.label = "Field", .color = defaults.field}}}},
                            .visibleRows = 9});
     s.shimmer = look.addToggle({.label = "shimmer (fancy)", .value = true});
@@ -1104,6 +1105,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!app.library.configExists(app.meta.fallback))
         app.meta.fallback = "default";
     app.library.loadConfig(app.meta.fallback);
+    const Preset& classic = presets[1];
+    if (app.s.tree.color("accent/Accent").get() == classic.accent && app.s.tree.color("window/Page").get() == classic.page && app.s.tree.color("window/Window").get() == classic.window) {
+        app.s.preset.set(0);
+        app.applyPreset(0);
+    }
     app.meta.current = app.meta.fallback;
     app.saveMeta();
     app.refreshConfigs(app.meta.current);
