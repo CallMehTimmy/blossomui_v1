@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <type_traits>
 #include <unordered_map>
@@ -144,7 +145,8 @@ struct LibraryData {
     bool ready = false;
     bool ownsRegular = false;
     bool ownsBold = false;
-    bool dashed = false;
+    bool fitted = false;
+    bool patched = false;
 };
 
 namespace {
@@ -239,14 +241,70 @@ void outline(const Frame& f, ImVec2 a, ImVec2 b, const Color& c) {
     fill(f, {b.x - t, a.y + t}, {b.x, b.y - t}, c);
 }
 
+const assets::GlyphPatch* findPatch(const Frame& f, ImFont* font, char symbol) {
+    const LibraryData& lib = *f.lib;
+    const bool bold = font == lib.fonts.bold;
+    if (!lib.patched || (bold ? !lib.ownsBold : font != lib.fonts.regular || !lib.ownsRegular))
+        return nullptr;
+    for (const assets::GlyphPatch& patch : assets::glyphPatches)
+        if (patch.bold == bold && patch.symbol == symbol)
+            return &patch;
+    return nullptr;
+}
+
+void drawPatch(const Frame& f, const assets::GlyphPatch& patch, ImVec2 pos, ImU32 colour) {
+    for (int y = 0; y < patch.height; ++y) {
+        int x = 0;
+        while (x < patch.width) {
+            if (patch.rows[y * patch.width + x] != '#') {
+                ++x;
+                continue;
+            }
+            int run = 1;
+            while (x + run < patch.width && patch.rows[y * patch.width + x + run] == '#')
+                ++run;
+            f.dl->AddRectFilled({pos.x + float(x), pos.y + float(y)}, {pos.x + float(x + run), pos.y + float(y + 1)}, colour);
+            x += run;
+        }
+    }
+}
+
 void plainText(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const char* begin, const char* end = nullptr) {
+    if (!end)
+        end = begin + std::strlen(begin);
     const float t = snap(f, 1.0f);
     const ImU32 dark = pack({0.0f, 0.0f, 0.0f, 1.0f}, f.alpha * c.a);
+    const ImU32 lit = ink(f, c);
+    bool patched = false;
+    for (const char* p = begin; p < end && !patched; ++p)
+        patched = findPatch(f, font, *p) != nullptr;
+    const auto stroke = [&](float dx, float dy, ImU32 colour) {
+        if (!patched) {
+            f.dl->AddText(font, font->FontSize, {pos.x + dx, pos.y + dy}, colour, begin, end);
+            return;
+        }
+        float x = pos.x + dx;
+        const char* run = begin;
+        for (const char* p = begin;; ++p) {
+            const assets::GlyphPatch* patch = p < end ? findPatch(f, font, *p) : nullptr;
+            if (p < end && !patch)
+                continue;
+            if (p > run) {
+                f.dl->AddText(font, font->FontSize, {x, pos.y + dy}, colour, run, p);
+                x += font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, run, p).x;
+            }
+            if (p == end)
+                break;
+            drawPatch(f, *patch, {x + (patch->bold ? 0.0f : t), pos.y + dy + float(11 + patch->top)}, colour);
+            x += float(patch->width + 1);
+            run = p + 1;
+        }
+    };
     for (int dx = -1; dx <= 1; ++dx)
         for (int dy = -1; dy <= 1; ++dy)
             if (dx != 0 || dy != 0)
-                f.dl->AddText(font, font->FontSize, {pos.x + float(dx) * t, pos.y + float(dy) * t}, dark, begin, end);
-    f.dl->AddText(font, font->FontSize, pos, ink(f, c), begin, end);
+                stroke(float(dx) * t, float(dy) * t, dark);
+    stroke(0.0f, 0.0f, lit);
 }
 
 void text(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const char* begin, const char* end = nullptr) {
@@ -264,27 +322,6 @@ void text(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const std::s
 
 void textRight(const Frame& f, ImFont* font, float right, float y, const Color& c, const std::string& value) {
     text(f, font, {right + snap(f, 2.0f) - measure(font, value.c_str()).x, y}, c, value);
-}
-
-float tightWidth(const Frame& f, ImFont* font, const std::string& value) {
-    float width = 0.0f;
-    for (char c : value) {
-        const ImFontGlyph* glyph = font->FindGlyph(static_cast<ImWchar>(static_cast<unsigned char>(c)));
-        const float ink = glyph ? glyph->X1 - glyph->X0 : 0.0f;
-        width += (ink > 0.0f ? ink : glyph ? glyph->AdvanceX : 0.0f) + snap(f, 1.0f);
-    }
-    return value.empty() ? 0.0f : width - snap(f, 1.0f);
-}
-
-void tightText(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const std::string& value) {
-    float pen = pos.x;
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const ImFontGlyph* glyph = font->FindGlyph(static_cast<ImWchar>(static_cast<unsigned char>(value[i])));
-        const float ink = glyph ? glyph->X1 - glyph->X0 : 0.0f;
-        if (ink > 0.0f)
-            plainText(f, font, {pen - glyph->X0, pos.y}, c, value.c_str() + i, value.c_str() + i + 1);
-        pen += (ink > 0.0f ? ink : glyph ? glyph->AdvanceX : 0.0f) + snap(f, 1.0f);
-    }
 }
 
 std::string fit(ImFont* font, const std::string& value, float width) {
@@ -683,7 +720,7 @@ struct LabelNode : Node {
         const Theme& th = theme(f);
         const float t = snap(f, 1.0f);
         const Color c = !f.enabled ? th.textDisabled : dim ? th.textDim : th.text;
-        const float valueWidth = value.empty() ? 0.0f : measure(regularFont(f), value.c_str()).x + snap(f, 2.0f);
+        const float valueWidth = value.empty() ? 0.0f : measure(regularFont(f), value.c_str()).x;
         const std::vector<std::string> lines = value.empty() ? wrap(font, flags->label, width) : std::vector<std::string>{fit(font, flags->label, width - valueWidth)};
         float y = pos.y + (bold ? 0.0f : t);
         for (const std::string& line : lines) {
@@ -1153,12 +1190,12 @@ float keyButton(const Frame& f, int index, float right, float y, const std::shar
     Registry& registry = *f.lib->registry;
     const bool listening = registry.listening.lock() == entry;
     const std::string label = listening ? std::string("[...]") : keyLabel(entry->binding->value.key);
-    const float width = tightWidth(f, regularFont(f), label);
+    const float width = measure(regularFont(f), label.c_str()).x - snap(f, 1.0f);
     const ImVec2 a(right + snap(f, 1.0f) - width, y);
     const ImVec2 b(right + snap(f, 1.0f), y + snap(f, rowHeight));
     ImGui::PushID(index);
     const Hit h = hit(f, "key", {a.x - snap(f, 2.0f), a.y}, b);
-    tightText(f, regularFont(f), {a.x, y + snap(f, 1.0f)}, !f.enabled ? th.textDisabled : listening || h.hovered ? mix(accent, th.text, 0.2f) : th.textDim, label);
+    text(f, regularFont(f), {a.x, y + snap(f, 1.0f)}, !f.enabled ? th.textDisabled : listening || h.hovered ? mix(accent, th.text, 0.2f) : th.textDim, label);
     if (h.clicked)
         registry.listening = listening ? std::weak_ptr<BindEntry>() : std::weak_ptr<BindEntry>(entry);
     if (h.rightClicked)
@@ -1468,7 +1505,8 @@ struct ListNode : Node {
         const float t = snap(f, 1.0f);
         const float rowH = snap(f, rowSize);
         const float textDrop = std::floor((rowH - snap(f, listRowHeight)) * 0.5f);
-        float y = pos.y + snap(f, 2.0f);
+        const bool bled = !framed && f.bleedRight > f.bleedLeft;
+        float y = pos.y + snap(f, framed ? 2.0f : -3.0f);
         if (searchable) {
             inputBox(f, "##filter", {pos.x - t, y}, {pos.x + width + t, y + snap(f, 16.0f)}, filter, placeholder, Icon::Search, false);
             y += snap(f, 21.0f);
@@ -1482,8 +1520,9 @@ struct ListNode : Node {
             if (needle.empty() || hay.find(needle) != std::string::npos)
                 shown.push_back(i);
         }
-        const ImVec2 a(pos.x - t, y);
-        const ImVec2 b(pos.x + width + t, y + rowH * float(visibleRows) + 2 * t);
+        const float natural = y + rowH * float(visibleRows) + 2 * t;
+        const ImVec2 a(bled ? f.bleedLeft - t : pos.x - t, y);
+        const ImVec2 b(bled ? f.bleedRight + t : pos.x + width + t, bled ? std::max(natural, f.bleedBottom + t) : natural);
         if (framed)
             drawListFrame(f, a, b);
         const float content = rowH * float(shown.size());
@@ -1496,33 +1535,40 @@ struct ListNode : Node {
         scroll = std::clamp(scroll, 0.0f, limit);
         const float offset = std::floor(approach(f, ImGui::GetID("scroll"), scroll, 22.0f));
         ImGui::PushClipRect({a.x + t, a.y + t}, {b.x - t, b.y - t}, true);
-        for (int n = 0; n < int(shown.size()); ++n) {
+        const int filled = framed ? int(shown.size()) : std::max(int(shown.size()), int(std::ceil((view + offset) / rowH)));
+        for (int n = 0; n < filled; ++n) {
             const float ry = a.y + t + float(n) * rowH - offset;
             if (ry + rowH < a.y || ry > b.y)
                 continue;
-            const int index = shown[n];
-            ImGui::PushID(index);
             const ImVec2 ra(a.x + t, ry);
             const ImVec2 rb(b.x - t - (limit > 0.0f ? snap(f, 5.0f) : 0.0f), ry + rowH);
+            if (!framed)
+                fill(f, ra, rb, grey(n % 2 == 0 ? 13.0f : 10.0f));
+            if (n >= int(shown.size()))
+                continue;
+            const int index = shown[n];
+            ImGui::PushID(index);
             const Hit row = hit(f, "row", ra, rb);
             const bool selected = state->value == index;
+            const float hover = animate(f, ImGui::GetID("hover"), row.hovered && !selected ? 1.0f : 0.0f, 0.15f);
             if (selected) {
                 fill(f, ra, rb, grey(34.0f));
                 fill(f, ra, {ra.x + 2 * t, rb.y}, accent);
-            } else if (row.hovered) {
-                fill(f, ra, rb, {1.0f, 1.0f, 1.0f, 0.04f});
+            } else if (hover > 0.0f) {
+                fill(f, ra, rb, {1.0f, 1.0f, 1.0f, (framed ? 0.04f : 0.05f) * hover});
             }
             float textX = ra.x + snap(f, 9.0f);
             if (items[index].image != ImTextureID{}) {
                 const float edge = snap(f, 12.0f);
                 const float top = std::floor(ry + (rowH - edge) * 0.5f);
+                fill(f, {textX - t, top - t}, {textX + edge + t, top + edge + t}, th.outline);
                 f.dl->AddImage(items[index].image, {textX, top}, {textX + edge, top + edge}, {0.0f, 0.0f}, {1.0f, 1.0f}, pack({1.0f, 1.0f, 1.0f, 1.0f}, f.alpha));
                 textX += edge + snap(f, 9.0f);
             }
-            const Color c = !f.enabled ? th.textDisabled : selected ? mix(th.text, accent, 0.45f) : th.buttonText;
+            const Color c = !f.enabled ? th.textDisabled : selected ? mix(th.text, accent, 0.45f) : mix(th.buttonText, th.text, 0.6f * hover);
             text(f, regularFont(f), {textX, ry + textDrop}, c, items[index].text);
             if (!items[index].tag.empty())
-                textRight(f, boldFont(f), rb.x - snap(f, 8.0f), ry + textDrop - t, selected ? th.textDim : th.textDisabled, items[index].tag);
+                textRight(f, boldFont(f), rb.x - snap(f, 9.0f), ry + textDrop - t, selected ? th.textDim : th.textDisabled, items[index].tag);
             if (row.clicked)
                 state->assign(index);
             ImGui::PopID();
@@ -1536,6 +1582,8 @@ struct ListNode : Node {
             if (offset < limit - 1.0f && framed)
                 fillV(f, {a.x + t, b.y - snap(f, 15.0f)}, {b.x - snap(f, 6.0f), b.y - t}, {th.well.r, th.well.g, th.well.b, 0.0f}, {th.well.r, th.well.g, th.well.b, 0.75f});
         }
+        if (!framed)
+            return natural - 2 * t - pos.y;
         float height = b.y - pos.y + snap(f, 3.0f);
         if (!summary.empty()) {
             char buffer[128];
@@ -2166,7 +2214,7 @@ struct KeybindRowsNode : Node {
             const Color c = *row.second->active ? th.text : th.textDim;
             text(f, regularFont(f), {pos.x, y}, c, row.first);
             const std::string tag = keyLabel(row.second->binding->value.key);
-            tightText(f, regularFont(f), {pos.x + width + snap(f, 1.0f) - tightWidth(f, regularFont(f), tag), y}, c, tag);
+            textRight(f, regularFont(f), pos.x + width, y, c, tag);
             y += snap(f, 16.0f);
         }
         return std::max(y - pos.y, snap(f, 16.0f));
@@ -2202,6 +2250,47 @@ std::shared_ptr<BindEntry> makeBinding(Registry& registry, Binding value, const 
     return entry;
 }
 
+void fitGlyphs(ImFont* font, float unit, bool bold) {
+    const ImFontAtlas* atlas = font->ContainerAtlas;
+    const unsigned char* alpha = atlas->TexPixelsAlpha8;
+    const unsigned int* colour = atlas->TexPixelsRGBA32;
+    const auto covered = [&](int x, int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+            if (alpha ? alpha[y * atlas->TexWidth + x] != 0 : (colour[y * atlas->TexWidth + x] >> IM_COL32_A_SHIFT) != 0)
+                return true;
+        return false;
+    };
+    for (ImFontGlyph& glyph : font->Glyphs) {
+        const float width = glyph.X1 - glyph.X0;
+        if (glyph.Visible && width > 0.0f) {
+            float lead = 0.0f;
+            float trail = 0.0f;
+            if (alpha || colour) {
+                const int x0 = int(glyph.U0 * float(atlas->TexWidth) + 0.5f);
+                const int x1 = int(glyph.U1 * float(atlas->TexWidth) + 0.5f);
+                const int y0 = int(glyph.V0 * float(atlas->TexHeight) + 0.5f);
+                const int y1 = int(glyph.V1 * float(atlas->TexHeight) + 0.5f);
+                const float texel = x1 > x0 ? width / float(x1 - x0) : 0.0f;
+                int first = x0;
+                int last = x1;
+                while (first < last && !covered(first, y0, y1))
+                    ++first;
+                while (last > first && !covered(last - 1, y0, y1))
+                    --last;
+                lead = float(first - x0) * texel;
+                trail = float(x1 - last) * texel;
+            }
+            glyph.X0 = (bold ? 0.0f : unit) - lead;
+            glyph.X1 = glyph.X0 + width;
+            glyph.AdvanceX = width - lead - trail + unit;
+        } else if (glyph.Codepoint == ' ') {
+            glyph.AdvanceX = 3.0f * unit;
+        }
+        if (int(glyph.Codepoint) < font->IndexAdvanceX.Size)
+            font->IndexAdvanceX[int(glyph.Codepoint)] = glyph.AdvanceX;
+    }
+}
+
 void nudgeGlyph(ImFont* font, ImWchar codepoint, float lift, float advance, float shift = 0.0f) {
     ImFontGlyph* glyph = const_cast<ImFontGlyph*>(font->FindGlyphNoFallback(codepoint));
     if (!glyph)
@@ -2228,7 +2317,7 @@ ImFont* loadFont(const std::string& directory, const char* file, float size) {
     if (!probe)
         return nullptr;
     std::fclose(probe);
-    static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2212, 0x2212, 0};
+    static const ImWchar ranges[] = {0x0020, 0x00FF, 0};
     ImFontConfig config;
     config.PixelSnapH = true;
     config.OversampleH = 1;
@@ -2806,25 +2895,30 @@ void Library::render() {
     lib.dt = ImGui::GetIO().DeltaTime;
     lib.time += double(lib.dt);
     ++lib.frame;
-    if (!lib.dashed) {
-        lib.dashed = true;
+    if (!lib.fitted) {
+        lib.fitted = true;
         const float unit = std::floor(lib.config.scale + 0.5f);
+        lib.patched = lib.config.scale == 1.0f;
         if (lib.ownsRegular) {
             ImFont* font = lib.fonts.regular;
-            nudgeGlyph(font, 0x2212, unit, 0.0f);
+            fitGlyphs(font, unit, false);
+            nudgeGlyph(font, 'y', 0.0f, 5.0f * unit, -unit);
+            nudgeGlyph(font, 'W', 0.0f, 13.0f * unit);
+            nudgeGlyph(font, '\'', -unit, 0.0f);
             nudgeGlyph(font, '(', -unit, 0.0f);
             nudgeGlyph(font, ')', -unit, 0.0f);
-            nudgeGlyph(font, '_', -2.0f * unit, 7.0f * unit, unit);
-            nudgeGlyph(font, '.', 0.0f, 2.0f * unit);
-            nudgeGlyph(font, '1', 0.0f, 4.0f * unit);
-            if (font->FindGlyphNoFallback(0x2212))
-                font->AddRemapChar('-', 0x2212);
+            nudgeGlyph(font, '+', unit, 0.0f);
+            nudgeGlyph(font, '_', -2.0f * unit, 0.0f);
         }
-        if (lib.ownsBold && lib.fonts.bold->FindGlyphNoFallback(0x2212)) {
-            nudgeGlyph(lib.fonts.bold, 0x2212, unit, 0.0f);
+        if (lib.ownsBold) {
+            fitGlyphs(lib.fonts.bold, unit, true);
             nudgeGlyph(lib.fonts.bold, '@', -unit, 0.0f);
-            lib.fonts.bold->AddRemapChar('-', 0x2212);
+            nudgeGlyph(lib.fonts.bold, '_', -2.0f * unit, 0.0f);
         }
+        if (lib.patched)
+            for (const assets::GlyphPatch& patch : assets::glyphPatches)
+                if (patch.bold ? lib.ownsBold : lib.ownsRegular)
+                    nudgeGlyph(patch.bold ? lib.fonts.bold : lib.fonts.regular, static_cast<ImWchar>(patch.symbol), 0.0f, float(patch.width + 1));
     }
     updateBindings(lib);
     for (std::size_t i = 0; i < lib.data.size(); ++i)

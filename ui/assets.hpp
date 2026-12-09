@@ -17,6 +17,85 @@ inline constexpr const char* regularFontFile = "micross.ttf";
 inline constexpr const char* boldFontFile = "tahomabd.ttf";
 inline constexpr float fontSize = 13.0f;
 
+struct GlyphPatch {
+    bool bold;
+    char symbol;
+    int width;
+    int height;
+    int top;
+    const char* rows;
+};
+
+inline constexpr GlyphPatch glyphPatches[] = {
+    {false, '\"', 3, 3, -10,
+     "# #"
+     "# #"
+     "# #"},
+    {false, '-', 5, 1, -3,
+     "#####"},
+    {false, '7', 5, 9, -9,
+     "#####"
+     "    #"
+     "   # "
+     "   # "
+     "  #  "
+     "  #  "
+     " #   "
+     " #   "
+     " #   "},
+    {false, '=', 5, 4, -5,
+     "#####"
+     "     "
+     "     "
+     "#####"},
+    {false, 'M', 7, 9, -9,
+     "#     #"
+     "#     #"
+     "##   ##"
+     "##   ##"
+     "# # # #"
+     "# # # #"
+     "#  #  #"
+     "#  #  #"
+     "#     #"},
+    {true, 'D', 6, 8, -8,
+     "####  "
+     "#  ## "
+     "#   ##"
+     "#   ##"
+     "#   ##"
+     "#   ##"
+     "#  ## "
+     "####  "},
+    {true, 'F', 4, 8, -8,
+     "####"
+     "#   "
+     "#   "
+     "####"
+     "#   "
+     "#   "
+     "#   "
+     "#   "},
+    {true, 'b', 6, 9, -9,
+     "##    "
+     "##    "
+     "##    "
+     "##    "
+     "##### "
+     "##  ##"
+     "##  ##"
+     "##  ##"
+     "##### "},
+    {true, 'g', 6, 7, -5,
+     " #####"
+     "##  ##"
+     "##  ##"
+     "##  ##"
+     " #####"
+     "    ##"
+     " #### "},
+};
+
 inline constexpr IconBitmap icons[] = {
     {Icon::Toggle, 12, 9, 4,
      "  579888751 "
