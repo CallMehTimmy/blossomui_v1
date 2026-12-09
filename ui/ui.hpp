@@ -98,6 +98,7 @@ struct State : Flags {
     }
 };
 
+struct Frame;
 struct Node;
 struct GroupData;
 struct SectionData;
@@ -298,9 +299,40 @@ struct ImageConfig {
     std::vector<std::pair<std::string, std::string>> rows;
 };
 
+struct CanvasInput {
+    bool hovered = false;
+    bool dragging = false;
+    bool rightDragging = false;
+    Vec2 delta;
+    float wheel = 0.0f;
+    bool doubleClicked = false;
+};
+
+class Canvas {
+public:
+    Canvas(const detail::Frame* frame, ImVec2 topLeft, ImVec2 bottomRight, CanvasInput input) : frame_(frame), topLeft_(topLeft), bottomRight_(bottomRight), input_(input) {}
+
+    ImDrawList* drawList() const;
+    ImVec2 topLeft() const { return topLeft_; }
+    ImVec2 bottomRight() const { return bottomRight_; }
+    float scale() const;
+    const CanvasInput& input() const { return input_; }
+    void text(ImVec2 pos, const Color& color, const std::string& text, bool bold = false) const;
+    float textWidth(const std::string& text, bool bold = false) const;
+
+private:
+    const detail::Frame* frame_;
+    ImVec2 topLeft_;
+    ImVec2 bottomRight_;
+    CanvasInput input_;
+};
+
 struct CanvasConfig {
     float height = 120.0f;
-    std::function<void(ImDrawList*, ImVec2, ImVec2)> draw;
+    std::function<void(const Canvas&)> draw;
+    bool interactive = false;
+    std::string tooltipTitle;
+    std::string tooltip;
 };
 
 struct SectionConfig {

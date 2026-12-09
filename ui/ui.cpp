@@ -205,6 +205,7 @@ struct LibraryData {
     bool hasWatermark = false;
     std::unordered_map<ImGuiID, AnimSlot> anims;
     std::string tooltip;
+    std::string tooltipTitle;
     std::string lastTooltip;
     float tooltipTime = 0.0f;
     bool tooltips = true;
@@ -907,14 +908,52 @@ struct CanvasNode : Node {
     CanvasConfig config;
 
     float draw(Frame& f, ImVec2 pos, float width) override {
-        const ImVec2 b(pos.x + width, pos.y + snap(f, config.height));
-        drawWell(f, pos, b);
-        if (config.draw) {
-            f.dl->PushClipRect({pos.x + f.scale, pos.y + f.scale}, {b.x - f.scale, b.y - f.scale}, true);
-            config.draw(f.dl, {pos.x + f.scale, pos.y + f.scale}, {b.x - f.scale, b.y - f.scale});
-            f.dl->PopClipRect();
+        const float t = snap(f, 1.0f);
+        const float top = pos.y + snap(f, 2.0f);
+        const ImVec2 a(pos.x - t, top);
+        const ImVec2 b(pos.x + width + t, top + snap(f, config.height));
+        const ImVec2 inner(a.x + t, a.y + t);
+        const ImVec2 innerEnd(b.x - t, b.y - t);
+        drawListFrame(f, a, b);
+        CanvasInput input;
+        if (config.interactive && f.enabled && f.interactive && innerEnd.x - inner.x >= 1.0f && innerEnd.y - inner.y >= 1.0f) {
+            ImGuiIO& io = ImGui::GetIO();
+            ImGui::SetCursorScreenPos(inner);
+            ImGui::InvisibleButton("canvas", {innerEnd.x - inner.x, innerEnd.y - inner.y}, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+            const bool active = ImGui::IsItemActive();
+            input.hovered = ImGui::IsItemHovered();
+            input.dragging = active && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+            input.rightDragging = active && !input.dragging && ImGui::IsMouseDown(ImGuiMouseButton_Right);
+            if (input.dragging || input.rightDragging)
+                input.delta = {io.MouseDelta.x, io.MouseDelta.y};
+            input.doubleClicked = input.hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+            if (input.hovered && io.MouseWheel != 0.0f) {
+                input.wheel = io.MouseWheel;
+                io.MouseWheel = 0.0f;
+            }
+            if (input.hovered || active)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (input.hovered && f.lib->tooltips && (!config.tooltip.empty() || !config.tooltipTitle.empty())) {
+                f.lib->tooltip = config.tooltip;
+                f.lib->tooltipTitle = config.tooltipTitle;
+            }
         }
-        return snap(f, config.height) + snap(f, 4.0f);
+        if (config.draw) {
+            ImDrawList* dl = f.dl;
+            const int first = dl->VtxBuffer.Size;
+            Frame solid = f;
+            solid.alpha = 1.0f;
+            dl->PushClipRect(inner, innerEnd, true);
+            config.draw(Canvas(&solid, inner, innerEnd, input));
+            dl->PopClipRect();
+            if (f.alpha < 1.0f)
+                for (int i = first; i < dl->VtxBuffer.Size; ++i) {
+                    ImU32& col = dl->VtxBuffer[i].col;
+                    const float faded = float((col >> IM_COL32_A_SHIFT) & 0xFFu) * std::max(f.alpha, 0.0f);
+                    col = (col & ~IM_COL32_A_MASK) | (ImU32(faded + 0.5f) << IM_COL32_A_SHIFT);
+                }
+        }
+        return snap(f, config.height) + snap(f, 6.0f);
     }
 };
 
@@ -1509,7 +1548,7 @@ struct ColorNode : Node {
 
     float draw(Frame& f, ImVec2 pos, float width) override {
         const Theme& th = theme(f);
-        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, f.enabled ? th.text : th.textDisabled, state->label);
+        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, !f.enabled ? th.textDisabled : f.depth > 0 ? th.textDim : th.text, state->label);
         swatchButton(f, 0, pos.x + width, pos.y, *state);
         return snap(f, rowHeight);
     }
@@ -1520,7 +1559,7 @@ struct KeybindNode : Node {
 
     float draw(Frame& f, ImVec2 pos, float width) override {
         const Theme& th = theme(f);
-        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, f.enabled ? th.text : th.textDisabled, flags->label);
+        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, !f.enabled ? th.textDisabled : f.depth > 0 ? th.textDim : th.text, flags->label);
         keyButton(f, 0, pos.x + width, pos.y, entry);
         return snap(f, rowHeight);
     }
@@ -1531,7 +1570,7 @@ struct StepperNode : Node {
 
     float draw(Frame& f, ImVec2 pos, float width) override {
         const Theme& th = theme(f);
-        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, f.enabled ? th.text : th.textDisabled, flags->label);
+        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, !f.enabled ? th.textDisabled : f.depth > 0 ? th.textDim : th.text, flags->label);
         stepperButtons(f, pos.x + width, pos.y, part);
         return snap(f, rowHeight);
     }
@@ -2593,15 +2632,18 @@ void drawToasts(LibraryData& lib) {
 }
 
 void drawTooltip(LibraryData& lib) {
-    if (lib.tooltip.empty() || lib.tooltip != lib.lastTooltip) {
-        lib.lastTooltip = lib.tooltip;
+    const bool empty = lib.tooltip.empty() && lib.tooltipTitle.empty();
+    const std::string key = empty ? std::string() : lib.tooltipTitle + '\x1f' + lib.tooltip;
+    if (empty || key != lib.lastTooltip) {
+        lib.lastTooltip = key;
         lib.tooltipTime = 0.0f;
     }
-    if (lib.tooltip.empty())
+    if (empty)
         return;
     lib.tooltipTime += lib.dt;
     if (lib.tooltipTime < lib.config.theme.tooltipDelay) {
         lib.tooltip.clear();
+        lib.tooltipTitle.clear();
         return;
     }
     Frame f;
@@ -2611,22 +2653,28 @@ void drawTooltip(LibraryData& lib) {
     f.alpha = lib.config.theme.animations ? std::clamp((lib.tooltipTime - lib.config.theme.tooltipDelay) / 0.1f, 0.0f, 1.0f) : 1.0f;
     const Theme& th = theme(f);
     const float t = snap(f, 1.0f);
-    const std::vector<std::string> lines = wrap(regularFont(f), lib.tooltip, snap(f, 260.0f));
-    float width = 0.0f;
+    const bool titled = !lib.tooltipTitle.empty();
+    const std::vector<std::string> lines = lib.tooltip.empty() ? std::vector<std::string>() : wrap(regularFont(f), lib.tooltip, snap(f, 260.0f));
+    float width = titled ? measure(boldFont(f), lib.tooltipTitle.c_str()).x : 0.0f;
     for (const std::string& line : lines)
         width = std::max(width, measure(regularFont(f), line.c_str()).x);
+    const float lead = titled ? snap(f, 22.0f) : snap(f, 4.0f);
+    const float trail = titled ? snap(f, 8.0f) : snap(f, 5.0f);
     const ImVec2 mouse = ImGui::GetIO().MousePos;
     const ImVec2 a(std::floor(mouse.x + snap(f, 15.0f)), std::floor(mouse.y + snap(f, 16.0f)));
-    const ImVec2 b(a.x + width + snap(f, 14.0f), a.y + float(lines.size()) * snap(f, lineHeight) + snap(f, 9.0f));
-    fill(f, a, b, th.outline);
-    fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.frameLine);
+    const ImVec2 b(a.x + width + snap(f, 14.0f), a.y + lead + float(lines.size()) * snap(f, lineHeight) + trail - (titled && lines.empty() ? snap(f, 6.0f) : 0.0f));
+    fill(f, a, b, th.frameLine);
+    fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.outline);
     fill(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelBottom);
-    float y = a.y + snap(f, 4.0f);
+    if (titled)
+        text(f, boldFont(f), {a.x + snap(f, 8.0f), a.y + snap(f, 6.0f)}, th.text, lib.tooltipTitle);
+    float y = a.y + lead;
     for (const std::string& line : lines) {
-        text(f, regularFont(f), {a.x + snap(f, 7.0f), y}, th.textDim, line);
+        text(f, regularFont(f), {a.x + snap(f, titled ? 8.0f : 7.0f), y}, th.textDim, line);
         y += snap(f, lineHeight);
     }
     lib.tooltip.clear();
+    lib.tooltipTitle.clear();
 }
 
 void updateBindings(LibraryData& lib) {
@@ -3612,6 +3660,22 @@ Item Group::addImage(ImageConfig config) {
     auto node = makeNode<Flags, ImageNode>(*data_, config.title, true);
     node->config = std::move(config);
     return Item(node->flags);
+}
+
+ImDrawList* Canvas::drawList() const {
+    return frame_->dl;
+}
+
+float Canvas::scale() const {
+    return frame_->scale;
+}
+
+void Canvas::text(ImVec2 pos, const Color& color, const std::string& value, bool bold) const {
+    detail::text(*frame_, bold ? boldFont(*frame_) : regularFont(*frame_), pos, color, value);
+}
+
+float Canvas::textWidth(const std::string& value, bool bold) const {
+    return measure(bold ? boldFont(*frame_) : regularFont(*frame_), value.c_str()).x;
 }
 
 Item Group::addCanvas(CanvasConfig config) {

@@ -1,3 +1,4 @@
+#include "app/figure.hpp"
 #include "ui/ui.hpp"
 
 #include "imgui.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -245,6 +247,224 @@ struct Settings {
     ui::List configs;
 };
 
+struct EspPreview {
+    figure::Model model;
+    figure::View drawn;
+    figure::Bounds bounds;
+    std::vector<uint32_t> pixels;
+    ID3D11Texture2D* texture = nullptr;
+    ID3D11ShaderResourceView* view = nullptr;
+    int width = 0;
+    int height = 0;
+    bool fresh = false;
+    float yaw = figure::Model::defaultYaw;
+    float roll = 0.0f;
+    float zoom = 1.0f;
+    bool resetting = false;
+    ui::Toggle box;
+    ui::Toggle name;
+    ui::Toggle healthBar;
+    ui::Toggle healthNumber;
+    ui::Toggle tags;
+    ui::Toggle glow;
+    ui::Toggle peekaboo;
+    ui::Toggle boxCorners;
+    ui::Toggle boxFilled;
+    ui::Toggle barByHealth;
+    ui::Value<int> health;
+    ui::Value<int> paint;
+    ui::Value<int> seeThrough;
+    ui::Value<ui::Color> paintColour;
+    ui::Value<ui::Color> boxColour;
+    ui::Value<ui::Color> nameColour;
+    ui::Value<ui::Color> barColour;
+    ui::Value<ui::Color> numberColour;
+    ui::Value<ui::Color> tagColour;
+    ui::Value<std::vector<int>> tagList;
+
+    static constexpr const char* tagNames[] = {"Scoped", "Armor", "Reloading", "Flashed", "Defusing"};
+
+    EspPreview() = default;
+    EspPreview(const EspPreview&) = delete;
+    EspPreview& operator=(const EspPreview&) = delete;
+    ~EspPreview() { release(); }
+
+    void release() {
+        if (view)
+            view->Release();
+        if (texture)
+            texture->Release();
+        view = nullptr;
+        texture = nullptr;
+        width = height = 0;
+    }
+
+    void upload(int w, int h) {
+        if (!device || !context || w <= 0 || h <= 0)
+            return;
+        if (w != width || h != height || !texture) {
+            release();
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = UINT(w);
+            desc.Height = UINT(h);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DYNAMIC;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)))
+                return;
+            device->CreateShaderResourceView(texture, nullptr, &view);
+            width = w;
+            height = h;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(texture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return;
+        for (int y = 0; y < h; ++y)
+            std::memcpy(static_cast<unsigned char*>(mapped.pData) + std::size_t(y) * mapped.RowPitch, pixels.data() + std::size_t(y) * std::size_t(w), std::size_t(w) * 4);
+        context->Unmap(texture, 0);
+    }
+
+    static ImU32 colour(const ui::Color& c, float alpha = 1.0f) {
+        return ImGui::ColorConvertFloat4ToU32({c.r, c.g, c.b, c.a * alpha});
+    }
+
+    void steer(const ui::CanvasInput& input) {
+        const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
+        if (input.doubleClicked)
+            resetting = true;
+        if (input.dragging && (input.delta.x != 0.0f || input.delta.y != 0.0f)) {
+            yaw += input.delta.x * 0.01f;
+            resetting = false;
+        }
+        if (input.rightDragging && (input.delta.x != 0.0f || input.delta.y != 0.0f)) {
+            roll += input.delta.x * 0.01f;
+            resetting = false;
+        }
+        if (input.wheel != 0.0f) {
+            zoom = std::clamp(zoom * std::pow(1.12f, input.wheel), 0.5f, 2.5f);
+            resetting = false;
+        }
+        if (resetting) {
+            constexpr float tau = 6.2831853f;
+            yaw = figure::Model::defaultYaw + std::remainder(yaw - figure::Model::defaultYaw, tau);
+            roll = std::remainder(roll, tau);
+            const float k = 1.0f - std::exp(-14.0f * dt);
+            yaw += (figure::Model::defaultYaw - yaw) * k;
+            roll += (0.0f - roll) * k;
+            zoom += (1.0f - zoom) * k;
+            if (std::fabs(yaw - figure::Model::defaultYaw) < 0.001f && std::fabs(roll) < 0.001f && std::fabs(zoom - 1.0f) < 0.001f) {
+                yaw = figure::Model::defaultYaw;
+                roll = 0.0f;
+                zoom = 1.0f;
+                resetting = false;
+            }
+        }
+    }
+
+    void draw(const ui::Canvas& canvas) {
+        steer(canvas.input());
+        ImDrawList* dl = canvas.drawList();
+        const ImVec2 a = canvas.topLeft();
+        const ImVec2 b = canvas.bottomRight();
+        const float s = canvas.scale();
+        const auto snap = [s](float v) { return std::floor(v * s + 0.5f); };
+        const float t = std::max(snap(1.0f), 1.0f);
+        const ImU32 dot = IM_COL32(34, 34, 34, 255);
+        for (float y = a.y + snap(7.0f); y < b.y; y += snap(8.0f))
+            for (float x = a.x + snap(7.0f); x < b.x; x += snap(8.0f))
+                dl->AddRectFilled({x, y}, {x + t, y + t}, dot);
+
+        const int w = int(b.x - a.x);
+        const int h = int(b.y - a.y);
+        const ui::Color paintC = paintColour.get();
+        figure::View next;
+        next.yaw = yaw;
+        next.roll = roll;
+        next.zoom = zoom;
+        next.paint = !glow.get() ? figure::Paint::Textured : paint.get() == 1 ? figure::Paint::Gradient : paint.get() == 2 ? figure::Paint::Shaded : figure::Paint::Flat;
+        next.red = paintC.r;
+        next.green = paintC.g;
+        next.blue = paintC.b;
+        next.opacity = glow.get() ? paintC.a * float(seeThrough.get()) / 100.0f : 1.0f;
+        next.wall = peekaboo.get() && glow.get() ? 0.42f : 0.0f;
+        next.wallOpacity = 1.0f;
+        if (!fresh || !(next == drawn) || w != width || h != height) {
+            bounds = model.render(next, w, h, pixels);
+            upload(w, h);
+            drawn = next;
+            fresh = true;
+        }
+        if (!bounds.valid || !view)
+            return;
+
+        const float x0 = a.x + std::floor(bounds.x0) - t;
+        const float x1 = a.x + std::floor(bounds.x1) + t;
+        const float y0 = a.y + std::floor(bounds.y0) - t;
+        const float y1 = a.y + std::floor(bounds.y1) + t;
+        if (next.wall > 0.0f) {
+            const float top = a.y + std::floor(bounds.y1 - (bounds.y1 - bounds.y0) * next.wall);
+            dl->AddRectFilled({a.x, top}, b, IM_COL32(24, 22, 25, 255));
+            dl->AddRectFilled({a.x, top}, {b.x, top + t}, IM_COL32(58, 54, 58, 255));
+        }
+        dl->AddImage(reinterpret_cast<ImTextureID>(view), a, {a.x + float(width), a.y + float(height)});
+
+        const int hp = std::clamp(health.get(), 0, 100);
+        if (box.get()) {
+            const ImU32 c = colour(boxColour.get());
+            if (boxFilled.get())
+                dl->AddRectFilled({x0 + t, y0 + t}, {x1, y1}, colour(boxColour.get(), 0.12f));
+            if (boxCorners.get()) {
+                const float lx = std::floor((x1 - x0) * 0.25f);
+                const float ly = std::floor((y1 - y0) * 0.25f);
+                dl->AddRectFilled({x0, y0}, {x0 + lx, y0 + t}, c);
+                dl->AddRectFilled({x1 + t - lx, y0}, {x1 + t, y0 + t}, c);
+                dl->AddRectFilled({x0, y1}, {x0 + lx, y1 + t}, c);
+                dl->AddRectFilled({x1 + t - lx, y1}, {x1 + t, y1 + t}, c);
+                dl->AddRectFilled({x0, y0}, {x0 + t, y0 + ly}, c);
+                dl->AddRectFilled({x1, y0}, {x1 + t, y0 + ly}, c);
+                dl->AddRectFilled({x0, y1 + t - ly}, {x0 + t, y1 + t}, c);
+                dl->AddRectFilled({x1, y1 + t - ly}, {x1 + t, y1 + t}, c);
+            } else {
+                dl->AddRectFilled({x0, y0}, {x1 + t, y0 + t}, c);
+                dl->AddRectFilled({x0, y1}, {x1 + t, y1 + t}, c);
+                dl->AddRectFilled({x0, y0}, {x0 + t, y1 + t}, c);
+                dl->AddRectFilled({x1, y0}, {x1 + t, y1 + t}, c);
+            }
+        }
+        const float barRight = x0 - snap(4.0f);
+        const float barLeft = barRight - snap(2.0f);
+        const float barBottom = y1 + t;
+        const float barTop = barBottom - std::floor(float(hp) / 100.0f * (barBottom - y0) + 0.5f);
+        if (healthBar.get()) {
+            const ui::Color c = barByHealth.get() ? ui::Color{std::min(2.0f - 2.0f * float(hp) / 100.0f, 1.0f), std::min(2.0f * float(hp) / 100.0f, 1.0f), 0.25f, 1.0f} : barColour.get();
+            dl->AddRectFilled({barLeft, barTop}, {barRight, barBottom}, colour(c));
+        }
+        if (healthNumber.get()) {
+            const std::string number = std::to_string(hp);
+            canvas.text({barLeft - snap(3.0f) - canvas.textWidth(number), barTop - snap(7.0f)}, numberColour.get(), number);
+        }
+        if (name.get()) {
+            const std::string label = "sleepy kitty";
+            canvas.text({std::floor((x0 + x1) * 0.5f + snap(2.0f) - canvas.textWidth(label) * 0.5f), y0 - snap(17.0f)}, nameColour.get(), label);
+        }
+        if (tags.get()) {
+            std::vector<int> shown = tagList.get();
+            std::sort(shown.begin(), shown.end());
+            float y = y0;
+            for (int index : shown) {
+                if (index < 0 || index >= int(std::size(tagNames)))
+                    continue;
+                canvas.text({x1 + snap(7.0f), y}, tagColour.get(), tagNames[index]);
+                y += snap(11.0f);
+            }
+        }
+    }
+};
+
 struct Preset {
     const char* name;
     ui::Color accent;
@@ -271,6 +491,7 @@ struct App {
     ui::Tab* settingsTab = nullptr;
     int settingsIndex = 0;
     Settings s;
+    EspPreview preview;
     Meta meta;
     std::filesystem::path metaFile;
     std::vector<std::string> configNames;
@@ -617,17 +838,40 @@ void App::buildOtherTabs(ui::Window& window) {
     ui::Page& player = visuals.addSubtab("Player", ui::Icon::User);
     visuals.addSubtab("World", ui::Icon::Globe).addSection("environment").addSliderFloat({.label = "time of day", .value = 12.0f, .min = 0.0f, .max = 24.0f, .format = "%.1fh"});
     visuals.addSubtab("Local", ui::Icon::Eye).addSection("camera").addSliderInt({.label = "field of view", .value = 90, .min = 60, .max = 120, .format = "%d deg"});
+    const ui::Color white{1.0f, 1.0f, 1.0f, 1.0f};
+    EspPreview& p = preview;
     ui::Section& esp = player.addSection({.title = "ESP", .column = 0});
-    esp.addCanvas({.height = 150.0f, .draw = [](ImDrawList* dl, ImVec2 a, ImVec2 b) {
-                       const ImVec2 c((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
-                       dl->AddRect({c.x - 20, c.y - 50}, {c.x + 20, c.y + 50}, IM_COL32(255, 255, 255, 255));
-                       dl->AddRectFilled({c.x - 26, c.y - 50}, {c.x - 24, c.y + 50}, IM_COL32(120, 220, 140, 255));
-                   }});
-    esp.addToggle({.label = "box", .value = true}).options().addToggle({.label = "filled", .value = false});
-    esp.addSliderInt({.label = "fake health", .value = 87, .min = 0, .max = 100});
+    esp.addCanvas({.height = 170.0f, .draw = [this](const ui::Canvas& canvas) { preview.draw(canvas); }, .interactive = true, .tooltipTitle = "Drag to turn the model, right drag to roll it.", .tooltip = "Wheel to zoom, double click to reset."});
+    p.box = esp.addToggle({.label = "box", .value = true});
+    p.boxColour = p.box.options().addColor({.label = "colour", .value = white});
+    p.boxCorners = p.box.options().addToggle({.label = "corners only", .value = false});
+    p.boxFilled = p.box.options().addToggle({.label = "filled", .value = false});
+    p.name = esp.addToggle({.label = "name", .value = true});
+    p.nameColour = p.name.options().addColor({.label = "colour", .value = white});
+    p.healthBar = esp.addToggle({.label = "health bar", .value = true});
+    p.barColour = p.healthBar.options().addColor({.label = "colour", .value = white});
+    p.barByHealth = p.healthBar.options().addToggle({.label = "colour by health", .value = false});
+    p.healthNumber = esp.addToggle({.label = "health number", .value = true});
+    p.numberColour = p.healthNumber.options().addColor({.label = "colour", .value = white});
+    p.tags = esp.addToggle({.label = "tags", .value = true});
+    p.tagColour = p.tags.options().addColor({.label = "colour", .value = white});
+    p.tagList = p.tags.options().addMultiDropdown({.label = "which ones", .items = {"Scoped", "Armor", "Reloading", "Flashed", "Defusing"}, .selected = {0, 1, 2}});
+    p.health = esp.addSliderInt({.label = "fake health", .value = 87, .min = 0, .max = 100});
+    p.glow = esp.addToggle({.label = "glow-up (uwu)", .value = true});
+    p.paint = p.glow.children().addDropdown({.label = "paint type", .items = {"flat", "gradient", "shaded"}, .selected = 0});
+    p.paintColour = p.glow.children().addColor({.label = "paint", .value = {0.93f, 0.93f, 0.93f, 1.0f}});
+    p.seeThrough = p.glow.children().addSliderInt({.label = "see-through", .value = 100, .min = 0, .max = 100, .format = "%d%%"});
+    p.peekaboo = p.glow.children().addToggle({.label = "peekaboo", .value = false});
+
     ui::Section& guest = player.addSection({.title = "the guest list", .column = 1});
     guest.addToggle({.label = "team one", .value = true});
+    guest.addToggle({.label = "team two", .value = false});
     guest.addSliderInt({.label = "how far", .value = 250, .min = 0, .max = 500, .format = "%dm"});
+    guest.addMultiDropdown({.label = "on the guest list", .items = {"the sweats", "the copers", "the bots", "everyone else"}, .selected = {0, 1}});
+    ui::Section& looks = player.addSection({.title = "looks", .column = 1});
+    looks.addToggle({.label = "fade when far", .value = true});
+    looks.addSliderInt({.label = "fade amount", .value = 40, .min = 0, .max = 100, .format = "%d%%"});
+    looks.addDropdown({.label = "text size", .items = {"small", "normal", "big"}, .selected = 1});
 
     ui::Tab& music = window.addTab("Music");
     music.addSubtab("Player", ui::Icon::Music).addSection("now playing").addLabel({.text = "nothing is playing."});
