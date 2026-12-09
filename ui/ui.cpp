@@ -1,6 +1,7 @@
 #include "ui.hpp"
 
 #include "assets.hpp"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,8 +9,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <charconv>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
+#include <sstream>
 #include <type_traits>
 #include <unordered_map>
 
@@ -23,9 +28,36 @@ struct BindEntry {
     std::weak_ptr<Flags> owner;
 };
 
+struct Json {
+    enum class Kind { Null, Bool, Number, Text, Array, Object };
+    Kind kind = Kind::Null;
+    bool boolean = false;
+    double number = 0.0;
+    std::string text;
+    std::vector<Json> items;
+    std::vector<std::pair<std::string, Json>> fields;
+
+    const Json* find(const std::string& key) const {
+        for (const auto& field : fields)
+            if (field.first == key)
+                return &field.second;
+        return nullptr;
+    }
+};
+
+struct Persisted {
+    std::string key;
+    std::function<bool()> alive;
+    std::function<void(std::string&)> write;
+    std::function<bool(const Json&)> read;
+    std::function<void()> reset;
+};
+
 struct Registry {
     std::vector<std::weak_ptr<BindEntry>> bindings;
     std::weak_ptr<BindEntry> listening;
+    std::vector<Persisted> persisted;
+    std::unordered_map<std::string, int> keys;
 };
 
 struct Frame {
@@ -50,6 +82,7 @@ struct Node {
 
 struct GroupData {
     std::shared_ptr<Registry> registry;
+    std::string path;
     std::vector<std::shared_ptr<Node>> nodes;
     std::vector<std::unique_ptr<Group>> groups;
 };
@@ -71,6 +104,7 @@ struct SectionData {
 
 struct PageData {
     std::shared_ptr<Registry> registry;
+    std::string path;
     std::vector<std::unique_ptr<Section>> sections;
     std::vector<std::shared_ptr<SectionData>> data;
     std::string label;
@@ -85,6 +119,7 @@ struct PageData {
 
 struct TabData {
     std::shared_ptr<Registry> registry;
+    std::string path;
     std::vector<std::unique_ptr<Page>> pages;
     std::vector<std::shared_ptr<PageData>> data;
     std::shared_ptr<State<int>> selected = std::make_shared<State<int>>();
@@ -95,6 +130,7 @@ struct TabData {
 struct WindowData {
     LibraryData* lib = nullptr;
     WindowConfig config;
+    std::string path;
     std::vector<std::unique_ptr<Tab>> tabs;
     std::vector<std::shared_ptr<TabData>> data;
     std::shared_ptr<State<int>> selected = std::make_shared<State<int>>();
@@ -114,12 +150,19 @@ struct WindowData {
     int shownPage = 0;
     float fade = 1.0f;
     bool fadingOut = false;
+    ImVec2 dragRaw = {0.0f, 0.0f};
+    bool dragging = false;
 };
 
 struct Toast {
     Notification note;
     float age = 0.0f;
     float shown = 0.0f;
+    float y = 0.0f;
+    float from = 0.0f;
+    float to = 0.0f;
+    float glide = 1.0f;
+    bool placed = false;
 };
 
 struct AnimSlot {
@@ -127,9 +170,16 @@ struct AnimSlot {
     int frame = 0;
 };
 
+struct FontSet {
+    float scale = 1.0f;
+    ImFont* regular = nullptr;
+    ImFont* bold = nullptr;
+};
+
 struct LibraryData {
     LibraryConfig config;
     Fonts fonts;
+    std::vector<FontSet> fontSets;
     std::shared_ptr<Registry> registry = std::make_shared<Registry>();
     std::vector<std::unique_ptr<Window>> windows;
     std::vector<std::unique_ptr<Panel>> panels;
@@ -139,6 +189,13 @@ struct LibraryData {
     bool hasWatermark = false;
     std::unordered_map<ImGuiID, AnimSlot> anims;
     std::string tooltip;
+    std::string lastTooltip;
+    float tooltipTime = 0.0f;
+    bool tooltips = true;
+    bool confirmScary = true;
+    bool noteHandle = false;
+    ImVec2 noteAnchor = {-1.0f, -1.0f};
+    double effectTime = 0.0;
     double time = 0.0;
     float dt = 0.0f;
     int frame = 0;
@@ -244,7 +301,7 @@ void outline(const Frame& f, ImVec2 a, ImVec2 b, const Color& c) {
 const assets::GlyphPatch* findPatch(const Frame& f, ImFont* font, char symbol) {
     const LibraryData& lib = *f.lib;
     const bool bold = font == lib.fonts.bold;
-    if (!lib.patched || (bold ? !lib.ownsBold : font != lib.fonts.regular || !lib.ownsRegular))
+    if (!lib.patched || lib.config.scale != 1.0f || (bold ? !lib.ownsBold : font != lib.fonts.regular || !lib.ownsRegular))
         return nullptr;
     for (const assets::GlyphPatch& patch : assets::glyphPatches)
         if (patch.bold == bold && patch.symbol == symbol)
@@ -420,6 +477,10 @@ float animate(const Frame& f, ImGuiID id, float target, float duration) {
     if (slot.frame == 0)
         slot.value = target;
     slot.frame = f.lib->frame;
+    if (!theme(f).animations) {
+        slot.value = target;
+        return target;
+    }
     const float speed = std::max(theme(f).animationSpeed, 0.01f);
     const float step = duration > 0.0f ? f.lib->dt * speed / duration : 1.0f;
     if (slot.value < target)
@@ -434,6 +495,10 @@ float approach(const Frame& f, ImGuiID id, float target, float rate) {
     if (slot.frame == 0)
         slot.value = target;
     slot.frame = f.lib->frame;
+    if (!theme(f).animations) {
+        slot.value = target;
+        return target;
+    }
     const float k = 1.0f - std::exp(-rate * f.lib->dt * std::max(theme(f).animationSpeed, 0.01f));
     slot.value += (target - slot.value) * k;
     if (std::fabs(target - slot.value) < 0.001f)
@@ -463,13 +528,13 @@ Hit hit(const Frame& f, const char* id, ImVec2 a, ImVec2 b) {
 float highlight(const Frame& f, float x, float width) {
     const float margin = snap(f, 52.0f);
     const float sigma = snap(f, 18.0f);
-    const double cycle = (f.lib->time - 1.58) / 2.5;
+    const double cycle = (f.lib->effectTime - 1.58) / 2.5;
     const float centre = -margin + (width + 2.0f * margin) * float(cycle - std::floor(cycle));
     return std::exp(-(x - centre) * (x - centre) / (2.0f * sigma * sigma));
 }
 
 float ripple(const Frame& f, float x) {
-    return 0.5f + 0.5f * std::sin(float(std::fmod(3.5 * f.lib->time, 6.283185307179586)) - 0.0712f * x / f.scale + 0.937f);
+    return 0.5f + 0.5f * std::sin(float(std::fmod(3.5 * f.lib->effectTime, 6.283185307179586)) - 0.0712f * x / f.scale + 0.937f);
 }
 
 void accentLine(const Frame& f, ImVec2 a, float width, bool underline = false) {
@@ -521,7 +586,7 @@ void waveTitle(const Frame& f, ImVec2 pos, const std::string& title, bool wave, 
     const Color accent = accentOf(f);
     const Color white = {1.0f, 1.0f, 1.0f, 1.0f};
     const float width = measure(font, title.c_str()).x;
-    const float clock = float(std::fmod(3.5 * f.lib->time, 6.283185307179586));
+    const float clock = float(std::fmod(3.5 * f.lib->effectTime, 6.283185307179586));
     float x = pos.x;
     for (std::size_t i = 0; i < title.size(); ++i) {
         const char* glyph = title.c_str() + i;
@@ -703,7 +768,7 @@ PopupScope beginPopup(const Frame& f, const char* id, ImVec2 pos, ImVec2 size) {
         const ImVec2 b(pos.x + size.x, pos.y + size.y);
         fill(scope.frame, pos, b, th.outline);
         fill(scope.frame, {pos.x + t, pos.y + t}, {b.x - t, b.y - t}, th.frameLine);
-        fillV(scope.frame, {pos.x + 2 * t, pos.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelTop, th.panelBottom);
+        fillV(scope.frame, {pos.x + 2 * t, pos.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.popup, th.panelBottom);
     }
     return scope;
 }
@@ -724,7 +789,7 @@ struct LabelNode : Node {
         const std::vector<std::string> lines = value.empty() ? wrap(font, flags->label, width) : std::vector<std::string>{fit(font, flags->label, width - valueWidth)};
         float y = pos.y + (bold ? 0.0f : t);
         for (const std::string& line : lines) {
-            text(f, font, {pos.x - (bold ? t : 0.0f), y}, c, line);
+            text(f, font, {pos.x, y}, c, line);
             y += snap(f, lineHeight);
         }
         if (!value.empty())
@@ -765,7 +830,7 @@ struct HeadingNode : Node {
         const float t = snap(f, 1.0f);
         drawIcon(f, icon, {pos.x - t, pos.y + snap(f, 6.0f)}, mix(accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.55f), accent);
         const float left = icon == Icon::None ? pos.x - t : pos.x + snap(f, 22.0f);
-        plainText(f, boldFont(f), {left, pos.y}, th.text, flags->label.c_str());
+        plainText(f, boldFont(f), {left + t, pos.y}, th.text, flags->label.c_str());
         plainText(f, regularFont(f), {left + t, pos.y + snap(f, 13.0f)}, th.textDim, subtitle.c_str());
         return snap(f, 28.0f);
     }
@@ -814,6 +879,7 @@ struct CanvasNode : Node {
 struct ButtonNode : Node {
     std::vector<ButtonConfig> buttons;
     std::vector<std::shared_ptr<Flags>> states;
+    std::vector<float> armed;
 
     float draw(Frame& f, ImVec2 pos, float width) override {
         const Theme& th = theme(f);
@@ -823,6 +889,7 @@ struct ButtonNode : Node {
         const float total = width + 2 * t;
         const int count = int(buttons.size());
         const float each = std::floor((total - gap * float(count - 1)) / float(count));
+        armed.resize(buttons.size(), 0.0f);
         float x = pos.x - t;
         for (int i = 0; i < count; ++i) {
             const float w = i == count - 1 ? pos.x + width + t - x : each;
@@ -834,18 +901,28 @@ struct ButtonNode : Node {
             const Hit h = hit(inner, "button", a, b);
             const float hover = animate(f, ImGui::GetID("hover"), h.held ? -0.4f : h.hovered ? 1.0f : 0.0f, 0.08f);
             ImGui::PopID();
+            armed[std::size_t(i)] = std::max(armed[std::size_t(i)] - f.lib->dt, 0.0f);
+            const bool asking = armed[std::size_t(i)] > 0.0f;
+            const std::string label = asking ? std::string("you sure?") : states[i]->label;
             if (states[i]->visible) {
                 if (buttons[i].style == ButtonStyle::Accent && inner.enabled) {
                     drawAccentButton(f, {a.x + t, a.y}, b, accent, std::max(hover, 0.0f));
-                    const ImVec2 size = measure(regularFont(f), states[i]->label.c_str());
-                    plainText(f, regularFont(f), {std::floor((a.x + b.x - size.x) * 0.5f), a.y + t}, mix(th.text, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f), states[i]->label.c_str());
+                    const ImVec2 size = measure(regularFont(f), label.c_str());
+                    plainText(f, regularFont(f), {std::floor((a.x + b.x - size.x) * 0.5f), a.y + t}, mix(th.text, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f), label.c_str());
                 } else {
                     drawButton(f, a, b, std::max(hover, 0.0f), !inner.enabled);
-                    textCentred(f, regularFont(f), a.x, b.x, a.y + t, inner.enabled ? th.buttonText : th.textDisabled, states[i]->label);
+                    textCentred(f, regularFont(f), a.x, b.x, a.y + t, !inner.enabled ? th.textDisabled : asking ? mix(th.text, accent, 0.5f) : th.buttonText, label);
                 }
             }
-            if (h.clicked && buttons[i].onClick)
-                buttons[i].onClick();
+            if (h.clicked) {
+                if (buttons[i].scary && f.lib->confirmScary && !asking) {
+                    armed[std::size_t(i)] = 3.0f;
+                } else {
+                    armed[std::size_t(i)] = 0.0f;
+                    if (buttons[i].onClick)
+                        buttons[i].onClick();
+                }
+            }
             x += w + gap;
         }
         return snap(f, 19.0f);
@@ -1269,6 +1346,7 @@ struct ToggleNode : Node {
     std::vector<std::shared_ptr<State<Color>>> colors;
     std::vector<StepperPart> steppers;
     std::shared_ptr<Registry> registry;
+    std::string path;
     std::string tooltip;
     bool checkable = true;
     bool collapsed = false;
@@ -1354,7 +1432,7 @@ struct ToggleNode : Node {
         if (!tooltip.empty()) {
             const ImVec2 a(labelX + labelWidth + snap(f, 8.0f), pos.y + snap(f, 3.0f));
             drawIcon(f, Icon::Info, a, th.textDisabled);
-            if (h.hovered || ImGui::IsMouseHoveringRect({a.x - 3 * t, pos.y}, {a.x + snap(f, 8.0f), pos.y + row}))
+            if (f.lib->tooltips && (h.hovered || ImGui::IsMouseHoveringRect({a.x - 3 * t, pos.y}, {a.x + snap(f, 8.0f), pos.y + row})))
                 f.lib->tooltip = tooltip;
         }
 
@@ -1543,7 +1621,7 @@ struct ListNode : Node {
             const ImVec2 ra(a.x + t, ry);
             const ImVec2 rb(b.x - t - (limit > 0.0f ? snap(f, 5.0f) : 0.0f), ry + rowH);
             if (!framed)
-                fill(f, ra, rb, grey(n % 2 == 0 ? 13.0f : 10.0f));
+                fill(f, ra, rb, grey(n % 2 == 0 ? 10.0f + 0.75f * float(theme(f).rowContrast) : 10.0f));
             if (n >= int(shown.size()))
                 continue;
             const int index = shown[n];
@@ -1614,7 +1692,7 @@ void drawSection(Frame& f, SectionData& section, ImVec2 pos, float width) {
     const ImVec2 b(pos.x + width, top + height);
     outline(local, a, b, th.frameLine);
     outline(local, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.outline);
-    fillV(local, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelTop, th.panelBottom);
+    fillV(local, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelGradient ? mix(th.panelBottom, th.panelTop, th.gradientDepth) : th.panelBottom, th.panelBottom);
 
     GroupData* body = section.body.get();
     const float padding = theme(f).sectionPadding;
@@ -1755,8 +1833,9 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     f.window = &w;
     f.scale = scale;
 
+    const bool moving = w.config.animated && lib.config.theme.animations;
     const float target = w.config.visible ? 1.0f : 0.0f;
-    if (!w.config.animated)
+    if (!moving)
         w.visibility = target;
     else if (w.visibility < target)
         w.visibility = std::min(w.visibility + lib.dt / 0.18f, target);
@@ -1782,8 +1861,8 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     if (w.shownSize.x <= 0.0f)
         w.shownSize = wanted;
     const float k = 1.0f - std::exp(-9.0f * lib.dt);
-    w.shownSize.x += (wanted.x - w.shownSize.x) * (w.config.animated ? k : 1.0f);
-    w.shownSize.y += (wanted.y - w.shownSize.y) * (w.config.animated ? k : 1.0f);
+    w.shownSize.x += (wanted.x - w.shownSize.x) * (moving ? k : 1.0f);
+    w.shownSize.y += (wanted.y - w.shownSize.y) * (moving ? k : 1.0f);
     const ImVec2 size(std::floor(w.shownSize.x + 0.5f), std::floor(w.shownSize.y + 0.5f));
     if (!w.placed) {
         w.position = w.config.position.x < 0.0f ? ImVec2(std::floor((io.DisplaySize.x - size.x) * 0.5f), std::floor((io.DisplaySize.y - size.y) * 0.5f)) : ImVec2(w.config.position.x, w.config.position.y);
@@ -1822,7 +1901,7 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     fill(f, ia, ib, w.panel ? th.well : th.page);
 
     if (band > 4.0f)
-        waveTitle(f, {a.x + snap(f, 9.0f), a.y + snap(f, 3.0f)}, w.config.title, w.config.titleWave && th.shimmer, 2.5f);
+        waveTitle(f, {a.x + snap(f, 9.0f), a.y + snap(f, 3.0f)}, w.config.title, w.config.titleWave && th.titleWave && th.shimmer, 2.5f);
     if (w.config.controls) {
         const ImVec2 close(b.x - snap(f, 16.0f), a.y + snap(f, 7.0f));
         const ImVec2 minimise(b.x - snap(f, 32.0f), close.y);
@@ -1855,10 +1934,31 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     if (w.config.draggable) {
         const Hit drag = hit(f, "drag", a, {b.x - (w.config.controls ? snap(f, 44.0f) : 0.0f), a.y + snap(f, band) + 3 * t});
         if (drag.held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
-            w.position.x += io.MouseDelta.x;
-            w.position.y += io.MouseDelta.y;
+            if (!w.dragging) {
+                w.dragging = true;
+                w.dragRaw = w.position;
+            }
+            w.dragRaw.x += io.MouseDelta.x;
+            w.dragRaw.y += io.MouseDelta.y;
+            ImVec2 next = w.dragRaw;
+            const float reach = snap(f, w.config.snap);
+            if (reach > 0.0f) {
+                if (std::fabs(next.x) < reach)
+                    next.x = 0.0f;
+                if (std::fabs(next.y) < reach)
+                    next.y = 0.0f;
+                if (std::fabs(io.DisplaySize.x - (next.x + size.x)) < reach)
+                    next.x = io.DisplaySize.x - size.x;
+                if (std::fabs(io.DisplaySize.y - (next.y + size.y)) < reach)
+                    next.y = io.DisplaySize.y - size.y;
+            }
+            w.position = {std::floor(next.x), std::floor(next.y)};
+        } else if (!drag.held) {
+            w.dragging = false;
         }
     }
+    if (w.config.topmost)
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
 
     if (w.panel) {
         Frame body = f;
@@ -1916,8 +2016,8 @@ void drawWindow(LibraryData& lib, WindowData& w) {
     }
     if (w.fadingOut) {
         w.fade -= lib.dt * th.animationSpeed / 0.1f;
-        if (w.fade <= 0.0f || !w.config.animated) {
-            w.fade = w.config.animated ? -0.6f : 1.0f;
+        if (w.fade <= 0.0f || !moving) {
+            w.fade = moving ? -0.6f : 1.0f;
             w.fadingOut = false;
             w.shownTab = w.selected->value;
             if (!w.data.empty())
@@ -1925,7 +2025,7 @@ void drawWindow(LibraryData& lib, WindowData& w) {
             page = shownPage(w);
         }
     } else if (w.fade < 1.0f) {
-        w.fade = w.config.animated ? std::min(w.fade + lib.dt * th.animationSpeed / 0.167f, 1.0f) : 1.0f;
+        w.fade = moving ? std::min(w.fade + lib.dt * th.animationSpeed / 0.167f, 1.0f) : 1.0f;
     }
 
     if (subtabs) {
@@ -1976,7 +2076,7 @@ void drawWindow(LibraryData& lib, WindowData& w) {
             const float pitch = snap(f, 5.0f);
             const float gridTop = va.y - (subtabs ? snap(f, subtabHeight) : 0.0f);
             for (float gx = va.x + t; gx < vb.x; gx += pitch)
-                fill(f, {gx, gridTop}, {gx + t, vb.y}, {1.0f, 1.0f, 1.0f, 0.008f});
+                fill(f, {gx, gridTop}, {gx + t, vb.y}, {1.0f, 1.0f, 1.0f, 0.008f * th.gridStrength});
         }
         ImGui::PushClipRect({va.x, va.y - (tabbed ? snap(f, 4.0f) : 0.0f)}, vb, true);
         const float inset = tabbed ? margin : snap(f, 3.0f);
@@ -2050,33 +2150,97 @@ ImVec2 cornerOrigin(Corner corner, ImVec2 size, ImVec2 display, float margin) {
     return {x, bottom ? display.y - size.y - margin : margin};
 }
 
+Hit overlayHit(const char* id, ImVec2 a, ImVec2 b) {
+    Hit result;
+    ImGui::SetNextWindowPos(a);
+    ImGui::SetNextWindowSize({b.x - a.x, b.y - a.y});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, {1.0f, 1.0f});
+    if (ImGui::Begin(id, nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing)) {
+        ImGui::SetCursorScreenPos(a);
+        result.clicked = ImGui::InvisibleButton("hit", {b.x - a.x, b.y - a.y});
+        result.hovered = ImGui::IsItemHovered();
+        result.held = ImGui::IsItemActive();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+    return result;
+}
+
 void drawWatermark(LibraryData& lib) {
-    if (!lib.hasWatermark || !lib.watermark.visible)
+    WatermarkConfig& mark = lib.watermark;
+    if (!lib.hasWatermark || !mark.visible || mark.opacity <= 0.0f)
         return;
     Frame f;
     f.lib = &lib;
     f.scale = lib.config.scale;
     f.dl = ImGui::GetForegroundDrawList();
+    f.alpha = std::clamp(mark.opacity, 0.0f, 1.0f);
     const Theme& th = theme(f);
-    float width = snap(f, 16.0f) + iconSize(f, lib.watermark.icon).x + snap(f, 8.0f) + measure(boldFont(f), lib.watermark.title.c_str()).x;
-    for (const std::string& field : lib.watermark.fields)
-        width += snap(f, 22.0f) + measure(regularFont(f), field.c_str()).x;
-    const ImVec2 size(width + snap(f, 26.0f), snap(f, 40.0f));
-    const ImVec2 a = cornerOrigin(lib.watermark.corner, size, ImGui::GetIO().DisplaySize, snap(f, 8.0f));
-    const ImVec2 b(a.x + size.x, a.y + size.y);
-    drawFrame(f, a, b, 4.0f, true);
-    fill(f, {a.x + snap(f, frameSide), a.y + snap(f, 9.0f)}, {b.x - snap(f, frameSide), b.y - snap(f, frameSide)}, th.well);
-    float x = a.x + snap(f, 15.0f);
-    drawIcon(f, lib.watermark.icon, {x, a.y + snap(f, 12.0f)}, mix(th.accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.55f), th.accent);
-    x += iconSize(f, lib.watermark.icon).x + snap(f, 8.0f);
-    text(f, boldFont(f), {x, a.y + snap(f, 13.0f)}, th.text, lib.watermark.title);
-    x += measure(boldFont(f), lib.watermark.title.c_str()).x;
-    for (const std::string& field : lib.watermark.fields) {
-        text(f, regularFont(f), {x + snap(f, 8.0f), a.y + snap(f, 13.0f)}, th.textDisabled, "/");
-        x += snap(f, 22.0f);
-        text(f, regularFont(f), {x, a.y + snap(f, 13.0f)}, th.textDim, field);
-        x += measure(regularFont(f), field.c_str()).x;
+    const float t = snap(f, 1.0f);
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float nameStart = snap(f, 34.0f);
+    float ink = nameStart + measure(boldFont(f), mark.title.c_str()).x - 2 * t;
+    for (const std::string& field : mark.fields)
+        ink += snap(f, 9.0f) + measure(regularFont(f), "/").x - 2 * t + snap(f, 8.0f) + measure(regularFont(f), field.c_str()).x - 2 * t;
+    const ImVec2 size(ink + snap(f, 14.0f), snap(f, 40.0f));
+    ImVec2 a = mark.position.x < 0.0f ? cornerOrigin(mark.corner, size, display, snap(f, 12.0f)) : ImVec2(mark.position.x, mark.position.y);
+    a = {std::floor(std::clamp(a.x, 0.0f, std::max(display.x - size.x, 0.0f))), std::floor(std::clamp(a.y, 0.0f, std::max(display.y - size.y, 0.0f)))};
+    if (mark.draggable) {
+        const Hit h = overlayHit("##blossomWatermark", a, {a.x + size.x, a.y + size.y});
+        if (h.held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            a.x = std::floor(a.x + ImGui::GetIO().MouseDelta.x);
+            a.y = std::floor(a.y + ImGui::GetIO().MouseDelta.y);
+            mark.position = {a.x, a.y};
+        }
     }
+    const ImVec2 b(a.x + size.x, a.y + size.y);
+    outline(f, a, b, th.frameEdge);
+    outline(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.outline);
+    outline(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.frameLine);
+    fill(f, {a.x + 3 * t, a.y + 3 * t}, {b.x - 3 * t, b.y - 3 * t}, th.frameFill);
+    outline(f, {a.x + 7 * t, a.y + 7 * t}, {b.x - 7 * t, b.y - 7 * t}, th.frameLine);
+    outline(f, {a.x + 8 * t, a.y + 8 * t}, {b.x - 8 * t, b.y - 8 * t}, th.outline);
+    fill(f, {a.x + 9 * t, a.y + 9 * t}, {b.x - 9 * t, b.y - 9 * t}, grey(15.0f));
+    drawIcon(f, mark.icon, {a.x + snap(f, 12.0f), a.y + snap(f, 12.0f)}, mix(th.accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.55f), th.accent);
+    float x = a.x + nameStart;
+    plainText(f, boldFont(f), {x, a.y + snap(f, 12.0f)}, th.text, mark.title.c_str());
+    x += measure(boldFont(f), mark.title.c_str()).x - 2 * t;
+    for (const std::string& field : mark.fields) {
+        x += snap(f, 9.0f);
+        text(f, regularFont(f), {x, a.y + snap(f, 13.0f)}, th.textDim, "/");
+        x += measure(regularFont(f), "/").x - 2 * t + snap(f, 8.0f);
+        text(f, regularFont(f), {x, a.y + snap(f, 13.0f)}, th.textDim, field);
+        x += measure(regularFont(f), field.c_str()).x - 2 * t;
+    }
+}
+
+struct ToastLayout {
+    ImVec2 box;
+    ImVec2 boxSize;
+    bool top = false;
+    int horizontal = 2;
+};
+
+ToastLayout toastLayout(const Frame& f, const LibraryData& lib, ImVec2 display) {
+    ToastLayout layout;
+    const float t = snap(f, 1.0f);
+    layout.boxSize = {measure(regularFont(f), "notifications (centre bottom)").x + snap(f, 20.0f) - 2 * t, snap(f, 20.0f)};
+    if (lib.noteAnchor.x < 0.0f) {
+        const Corner corner = lib.config.notificationCorner;
+        layout.top = corner == Corner::TopLeft || corner == Corner::TopCenter || corner == Corner::TopRight;
+        layout.horizontal = corner == Corner::TopLeft || corner == Corner::BottomLeft ? 0 : corner == Corner::TopCenter || corner == Corner::BottomCenter ? 1 : 2;
+        const float margin = snap(f, 12.0f);
+        const float x = layout.horizontal == 0 ? margin : layout.horizontal == 1 ? std::floor((display.x - layout.boxSize.x) * 0.5f) : display.x - margin - layout.boxSize.x;
+        layout.box = {x, layout.top ? margin - snap(f, 23.0f) : display.y - margin + snap(f, 4.0f)};
+        return layout;
+    }
+    layout.box = {std::floor(std::clamp(lib.noteAnchor.x, 0.0f, std::max(display.x - layout.boxSize.x, 0.0f))), std::floor(std::clamp(lib.noteAnchor.y, 0.0f, std::max(display.y - layout.boxSize.y, 0.0f)))};
+    const float centreX = layout.box.x + layout.boxSize.x * 0.5f;
+    layout.horizontal = centreX < display.x / 3.0f ? 0 : centreX > display.x * 2.0f / 3.0f ? 2 : 1;
+    layout.top = layout.box.y + layout.boxSize.y * 0.5f < display.y * 0.5f;
+    return layout;
 }
 
 void drawToasts(LibraryData& lib) {
@@ -2087,53 +2251,105 @@ void drawToasts(LibraryData& lib) {
     const Theme& th = theme(f);
     const float t = snap(f, 1.0f);
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const Corner corner = lib.config.notificationCorner;
-    const bool bottom = corner == Corner::BottomLeft || corner == Corner::BottomCenter || corner == Corner::BottomRight;
-    float cursor = bottom ? display.y - snap(f, 8.0f) : snap(f, 8.0f);
+    ToastLayout layout = toastLayout(f, lib, display);
+    if (lib.noteHandle) {
+        if (lib.noteAnchor.x < 0.0f && layout.box.y + layout.boxSize.y > display.y) {
+            layout.box.y = display.y - snap(f, 12.0f) - layout.boxSize.y;
+            layout.top = false;
+        }
+        if (layout.box.y < 0.0f)
+            layout.box.y = snap(f, 12.0f);
+        const ImVec2 a = layout.box;
+        const ImVec2 b(a.x + layout.boxSize.x, a.y + layout.boxSize.y);
+        const Hit h = overlayHit("##blossomToastHandle", a, b);
+        if (h.held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            lib.noteAnchor = {a.x + ImGui::GetIO().MouseDelta.x, a.y + ImGui::GetIO().MouseDelta.y};
+            layout = toastLayout(f, lib, display);
+        }
+        const ImVec2 c = layout.box;
+        const ImVec2 d(c.x + layout.boxSize.x, c.y + layout.boxSize.y);
+        fill(f, c, d, th.outline);
+        fill(f, {c.x + t, c.y + t}, {d.x - t, d.y - t}, h.hovered || h.held ? shade(th.frameLine, 1.6f) : grey(36.0f));
+        fill(f, {c.x + 2 * t, c.y + 2 * t}, {d.x - 2 * t, c.y + 3 * t}, grey(31.0f));
+        fillV(f, {c.x + 2 * t, c.y + 3 * t}, {d.x - 2 * t, d.y - 2 * t}, grey(24.0f), grey(19.0f));
+        const char* horizontal = layout.horizontal == 0 ? "left" : layout.horizontal == 1 ? "centre" : "right";
+        const std::string label = std::string("notifications (") + horizontal + (layout.top ? " top)" : " bottom)");
+        textCentred(f, regularFont(f), c.x, d.x, c.y + snap(f, 3.0f), th.textDim, label);
+    }
+    const float gap = snap(f, 3.0f);
+    float cursor = 0.0f;
     for (Toast& toast : lib.toasts) {
         toast.age += lib.dt;
         const bool leaving = toast.age > toast.note.duration;
-        toast.shown = std::clamp(toast.shown + (leaving ? -lib.dt / 0.25f : lib.dt / 0.2f), 0.0f, 1.0f);
+        const float speed = th.animations ? std::max(th.animationSpeed, 0.01f) : 1000.0f;
+        toast.shown = std::clamp(toast.shown + lib.dt * speed / (leaving ? -0.15f : 0.15f), 0.0f, 1.0f);
         const bool titled = !toast.note.title.empty();
-        const float maxText = snap(f, 250.0f);
-        const std::vector<std::string> lines = wrap(regularFont(f), toast.note.text, maxText);
-        float textWidth = titled ? measure(boldFont(f), toast.note.title.c_str()).x : 0.0f;
+        const std::vector<std::string> lines = wrap(regularFont(f), toast.note.text, snap(f, 250.0f));
+        float ink = titled ? snap(f, 22.0f) + measure(boldFont(f), toast.note.title.c_str()).x - 2 * t : 0.0f;
         for (const std::string& line : lines)
-            textWidth = std::max(textWidth, measure(regularFont(f), line.c_str()).x);
-        const ImVec2 size(textWidth + snap(f, 34.0f), snap(f, 10.0f) + (titled ? snap(f, 16.0f) : 0.0f) + float(lines.size()) * snap(f, 14.0f) + snap(f, 2.0f));
-        const ImVec2 slot = cornerOrigin(corner, size, display, snap(f, 8.0f));
-        const float ease = toast.shown * toast.shown * (3.0f - 2.0f * toast.shown);
-        const float slide = (1.0f - ease) * snap(f, 14.0f) * (corner == Corner::TopLeft || corner == Corner::BottomLeft ? -1.0f : corner == Corner::TopCenter || corner == Corner::BottomCenter ? 0.0f : 1.0f);
-        const ImVec2 a(std::floor(slot.x + slide), bottom ? cursor - size.y : cursor);
+            ink = std::max(ink, snap(f, 23.0f) + measure(regularFont(f), line.c_str()).x - 2 * t);
+        const ImVec2 size(ink + snap(f, 9.0f), titled ? snap(f, 40.0f) + snap(f, 16.0f) * float(std::max(int(lines.size()), 1) - 1) : snap(f, 24.0f));
+        if (!toast.placed) {
+            toast.placed = true;
+            toast.y = toast.from = toast.to = cursor;
+            toast.glide = 1.0f;
+        }
+        if (std::fabs(toast.to - cursor) > 0.5f) {
+            toast.from = toast.y;
+            toast.to = cursor;
+            toast.glide = 0.0f;
+        }
+        toast.glide = std::min(toast.glide + lib.dt * speed / 0.43f, 1.0f);
+        const float g = toast.glide * toast.glide * (3.0f - 2.0f * toast.glide);
+        toast.y = toast.from + (toast.to - toast.from) * g;
+        const float alpha = leaving ? toast.shown : 1.0f - (1.0f - toast.shown) * (1.0f - toast.shown);
+        const float slide = leaving ? 0.0f : snap(f, 12.0f) * (1.0f - alpha);
+        float x = layout.box.x;
+        if (layout.horizontal == 1)
+            x = std::floor(layout.box.x + (layout.boxSize.x - size.x) * 0.5f);
+        else if (layout.horizontal == 2)
+            x = layout.box.x + layout.boxSize.x - size.x;
+        const float y = layout.top ? layout.box.y + snap(f, 23.0f) + toast.y - slide : layout.box.y - snap(f, 4.0f) - toast.y - size.y + slide;
+        const ImVec2 a(std::floor(x), std::floor(y));
         const ImVec2 b(a.x + size.x, a.y + size.y);
-        f.alpha = ease;
-        fill(f, a, b, th.outline);
-        fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.frameLine);
-        fillV(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelTop, th.panelBottom);
+        f.alpha = alpha;
+        outline(f, a, b, grey(52.0f));
+        fill(f, {a.x + t, a.y + 2 * t}, {a.x + 2 * t, b.y - t}, th.outline);
+        fill(f, {b.x - 2 * t, a.y + 2 * t}, {b.x - t, b.y - t}, th.outline);
+        fill(f, {a.x + 2 * t, b.y - 2 * t}, {b.x - 2 * t, b.y - t}, th.outline);
         accentLine(f, {a.x + t, a.y + t}, size.x - 2 * t);
-        drawIcon(f, toast.note.icon, {a.x + snap(f, 9.0f), a.y + snap(f, 8.0f)}, mix(th.accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f), th.accent);
-        float y = a.y + snap(f, 6.0f);
-        if (titled) {
-            text(f, boldFont(f), {a.x + snap(f, 24.0f), y}, th.text, toast.note.title);
-            y += snap(f, 16.0f);
-        }
+        fillV(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, grey(21.0f), grey(18.0f));
+        drawIcon(f, toast.note.icon, {a.x + snap(f, 8.0f), a.y + snap(f, 8.0f)}, mix(th.accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f), th.accent);
+        float lineY = a.y + snap(f, titled ? 21.0f : 5.0f);
+        if (titled)
+            plainText(f, boldFont(f), {a.x + snap(f, 22.0f), a.y + snap(f, 4.0f)}, th.text, toast.note.title.c_str());
         for (const std::string& line : lines) {
-            text(f, regularFont(f), {a.x + snap(f, 24.0f), y}, titled ? th.textDim : th.text, line);
-            y += snap(f, 14.0f);
+            text(f, regularFont(f), {a.x + snap(f, 23.0f), lineY}, titled ? th.textDim : th.text, line);
+            lineY += snap(f, 16.0f);
         }
-        const float advance = (size.y + snap(f, 4.0f)) * ease;
-        cursor += bottom ? -advance : advance;
+        if (!(leaving && toast.shown <= 0.0f))
+            cursor += size.y + gap;
     }
     lib.toasts.erase(std::remove_if(lib.toasts.begin(), lib.toasts.end(), [](const Toast& toast) { return toast.age > toast.note.duration && toast.shown <= 0.0f; }), lib.toasts.end());
 }
 
 void drawTooltip(LibraryData& lib) {
+    if (lib.tooltip.empty() || lib.tooltip != lib.lastTooltip) {
+        lib.lastTooltip = lib.tooltip;
+        lib.tooltipTime = 0.0f;
+    }
     if (lib.tooltip.empty())
         return;
+    lib.tooltipTime += lib.dt;
+    if (lib.tooltipTime < 0.42f) {
+        lib.tooltip.clear();
+        return;
+    }
     Frame f;
     f.lib = &lib;
     f.scale = lib.config.scale;
     f.dl = ImGui::GetForegroundDrawList();
+    f.alpha = lib.config.theme.animations ? std::clamp((lib.tooltipTime - 0.42f) / 0.1f, 0.0f, 1.0f) : 1.0f;
     const Theme& th = theme(f);
     const float t = snap(f, 1.0f);
     const std::vector<std::string> lines = wrap(regularFont(f), lib.tooltip, snap(f, 260.0f));
@@ -2141,7 +2357,7 @@ void drawTooltip(LibraryData& lib) {
     for (const std::string& line : lines)
         width = std::max(width, measure(regularFont(f), line.c_str()).x);
     const ImVec2 mouse = ImGui::GetIO().MousePos;
-    const ImVec2 a(std::floor(mouse.x + snap(f, 14.0f)), std::floor(mouse.y + snap(f, 12.0f)));
+    const ImVec2 a(std::floor(mouse.x + snap(f, 15.0f)), std::floor(mouse.y + snap(f, 16.0f)));
     const ImVec2 b(a.x + width + snap(f, 14.0f), a.y + float(lines.size()) * snap(f, lineHeight) + snap(f, 9.0f));
     fill(f, a, b, th.outline);
     fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.frameLine);
@@ -2196,6 +2412,144 @@ void updateBindings(LibraryData& lib) {
     }
 }
 
+struct TreeEntry {
+    std::string label;
+    std::string path;
+    std::shared_ptr<State<Color>> colour;
+    std::vector<TreeEntry> children;
+    bool open = false;
+};
+
+struct TreeNode : Node {
+    std::vector<TreeEntry> items;
+    int visibleRows = 8;
+    float scroll = 0.0f;
+
+    struct Row {
+        TreeEntry* entry;
+        int depth;
+        bool last;
+    };
+
+    void collect(std::vector<TreeEntry>& level, int depth, std::vector<Row>& rows) {
+        for (std::size_t i = 0; i < level.size(); ++i) {
+            rows.push_back({&level[i], depth, i + 1 == level.size()});
+            if (!level[i].colour && level[i].open)
+                collect(level[i].children, depth + 1, rows);
+        }
+    }
+
+    TreeEntry* find(std::vector<TreeEntry>& level, const std::string& path) {
+        for (TreeEntry& entry : level) {
+            if (entry.path == path)
+                return &entry;
+            if (TreeEntry* found = find(entry.children, path))
+                return found;
+        }
+        return nullptr;
+    }
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const float t = snap(f, 1.0f);
+        const float rowH = snap(f, 14.0f);
+        std::vector<Row> rows;
+        collect(items, 0, rows);
+        const ImVec2 a(pos.x - t, pos.y + snap(f, 2.0f));
+        const ImVec2 b(pos.x + width + t, a.y + rowH * float(visibleRows) + 2 * t);
+        drawListFrame(f, a, b);
+        const float content = rowH * float(rows.size());
+        const float view = b.y - a.y - 2 * t;
+        const float limit = std::max(content - view, 0.0f);
+        if (f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b)) {
+            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f;
+            ImGui::GetIO().MouseWheel = 0.0f;
+        }
+        scroll = std::clamp(scroll, 0.0f, limit);
+        const float offset = std::floor(approach(f, ImGui::GetID("scroll"), scroll, 22.0f));
+        ImGui::PushClipRect({a.x + t, a.y + t}, {b.x - t, b.y - t}, true);
+        std::vector<float> guideTop(8, -1.0f);
+        for (std::size_t n = 0; n < rows.size(); ++n) {
+            const Row& row = rows[n];
+            const float ry = a.y + t + float(n) * rowH - offset;
+            const float indent = snap(f, 17.0f) * float(row.depth);
+            if (ry + rowH >= a.y && ry <= b.y) {
+                ImGui::PushID(row.entry);
+                const ImVec2 ra(a.x + t, ry);
+                const ImVec2 rb(b.x - t - (limit > 0.0f ? snap(f, 5.0f) : 0.0f), ry + rowH);
+                const Hit h = hit(f, "row", ra, rb);
+                const float hover = animate(f, ImGui::GetID("hover"), h.hovered ? 1.0f : 0.0f, 0.15f);
+                if (hover > 0.0f)
+                    fill(f, ra, rb, {1.0f, 1.0f, 1.0f, 0.04f * hover});
+                if (row.entry->colour) {
+                    drawIcon(f, Icon::Pencil, {a.x + snap(f, 23.0f) + indent - snap(f, 17.0f), ry + snap(f, 2.0f)}, th.textDisabled);
+                    const float labelX = a.x + snap(f, 42.0f) + indent - snap(f, 17.0f);
+                    text(f, regularFont(f), {labelX, ry + t}, mix(th.text, th.buttonText, 0.5f + 0.5f * (1.0f - hover)), row.entry->label);
+                    const float sx = labelX + measure(regularFont(f), row.entry->label.c_str()).x - 2 * t + snap(f, 8.0f);
+                    const ImVec2 sa(sx, ry + snap(f, 3.0f));
+                    const ImVec2 sb(sx + snap(f, 20.0f), sa.y + snap(f, 10.0f));
+                    const Color c = row.entry->colour->value;
+                    fill(f, sa, sb, h.hovered ? grey(130.0f) : grey(90.0f));
+                    fillV(f, {sa.x + t, sa.y + t}, {sb.x - t, sb.y - t}, mix(shade(c, 1.15f), {1.0f, 1.0f, 1.0f, 1.0f}, 0.02f), shade(c, 0.55f));
+                    if (h.clicked)
+                        ImGui::OpenPopup("picker");
+                    colorPopup(f, "picker", {sa.x, sb.y + snap(f, 3.0f)}, *row.entry->colour);
+                } else {
+                    if (h.clicked)
+                        row.entry->open = !row.entry->open;
+                    drawIcon(f, row.entry->open ? Icon::FolderOpen : Icon::Folder, {a.x + snap(f, row.entry->open ? 6.0f : 7.0f) + indent, ry + snap(f, 3.0f)}, th.textDim);
+                    text(f, regularFont(f), {a.x + snap(f, 25.0f) + indent, ry + t}, mix(th.buttonText, th.text, 0.6f * hover), row.entry->label);
+                    const Icon chevron = row.entry->open ? Icon::ChevronDown : Icon::ChevronRight;
+                    const ImVec2 size = iconSize(f, chevron);
+                    drawIcon(f, chevron, {std::floor(rb.x - snap(f, 12.0f) - size.x * 0.5f), ry + snap(f, row.entry->open ? 5.0f : 2.0f)}, h.hovered ? th.text : th.textDim);
+                }
+                ImGui::PopID();
+            }
+            if (!row.entry->colour && row.entry->open && row.depth < 7)
+                guideTop[std::size_t(row.depth)] = ry + rowH + t;
+            if (row.depth > 0 && row.last && guideTop[std::size_t(row.depth - 1)] >= 0.0f) {
+                const float lineX = a.x + snap(f, 13.0f) + snap(f, 17.0f) * float(row.depth - 1);
+                const float bottom = ry + snap(f, 8.0f);
+                fill(f, {lineX, guideTop[std::size_t(row.depth - 1)]}, {lineX + t, bottom}, th.frameLine);
+                fill(f, {lineX - t, bottom - t}, {lineX + 2 * t, bottom + 2 * t}, shade(th.frameLine, 1.5f));
+                guideTop[std::size_t(row.depth - 1)] = -1.0f;
+            }
+        }
+        ImGui::PopClipRect();
+        if (limit > 0.0f) {
+            const float track = view - 4 * t;
+            const float thumb = std::max(std::floor(track * view / content), snap(f, 12.0f));
+            const float top = a.y + 3 * t + std::floor((track - thumb) * (offset / limit));
+            fill(f, {b.x - snap(f, 4.0f), top}, {b.x - snap(f, 2.0f), top + thumb}, grey(84.0f));
+            if (offset < limit - 1.0f)
+                fillV(f, {a.x + t, b.y - snap(f, 15.0f)}, {b.x - snap(f, 6.0f), b.y - t}, {th.well.r, th.well.g, th.well.b, 0.0f}, {th.well.r, th.well.g, th.well.b, 0.75f});
+        }
+        return b.y - pos.y + snap(f, 3.0f);
+    }
+};
+
+struct RosterNode : Node {
+    std::vector<std::string> names;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const float t = snap(f, 1.0f);
+        const float pitch = snap(f, 16.0f);
+        float y = pos.y;
+        for (const std::string& name : names) {
+            const ImVec2 a(pos.x - t, y + t);
+            const ImVec2 b(a.x + snap(f, 13.0f), a.y + snap(f, 13.0f));
+            fill(f, a, b, grey(50.0f));
+            fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, grey(11.0f));
+            const std::string initial(1, char(std::toupper(static_cast<unsigned char>(name.empty() ? '?' : name.front()))));
+            textCentred(f, regularFont(f), a.x + t, b.x, y + t, th.textDim, initial);
+            text(f, regularFont(f), {pos.x + snap(f, 18.0f), y}, th.text, fit(regularFont(f), name, width - snap(f, 18.0f)));
+            y += pitch;
+        }
+        return std::max(y - pos.y, pitch);
+    }
+};
+
 struct KeybindRowsNode : Node {
     std::shared_ptr<Registry> registry;
 
@@ -2211,10 +2565,14 @@ struct KeybindRowsNode : Node {
         std::sort(rows.begin(), rows.end(), [](const auto& l, const auto& r) { return l.first < r.first; });
         float y = pos.y;
         for (const auto& row : rows) {
-            const Color c = *row.second->active ? th.text : th.textDim;
+            const bool on = *row.second->active;
+            const Color c = on ? mix(th.text, accentOf(f), 0.12f) : th.textDim;
             text(f, regularFont(f), {pos.x, y}, c, row.first);
             const std::string tag = keyLabel(row.second->binding->value.key);
-            textRight(f, regularFont(f), pos.x + width, y, c, tag);
+            if (on)
+                textRight(f, boldFont(f), pos.x + width - snap(f, 1.0f), y - snap(f, 1.0f), c, tag);
+            else
+                textRight(f, regularFont(f), pos.x + width, y, c, tag);
             y += snap(f, 16.0f);
         }
         return std::max(y - pos.y, snap(f, 16.0f));
@@ -2237,6 +2595,384 @@ std::shared_ptr<State<T>> makeState(const std::shared_ptr<N>& node, const T& val
     state->value = value;
     state->initial = value;
     return state;
+}
+
+std::string joinPath(const std::string& head, const std::string& tail) {
+    if (head.empty())
+        return tail;
+    if (tail.empty())
+        return head;
+    return head + "/" + tail;
+}
+
+std::string uniqueKey(Registry& registry, std::string key) {
+    const int count = ++registry.keys[key];
+    if (count > 1)
+        key += "#" + std::to_string(count);
+    return key;
+}
+
+void writeJson(std::string& out, const std::string& value) {
+    out += '"';
+    for (const unsigned char c : value) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buffer[8];
+                std::snprintf(buffer, sizeof buffer, "\\u%04x", unsigned(c));
+                out += buffer;
+            } else {
+                out += char(c);
+            }
+        }
+    }
+    out += '"';
+}
+
+void writeJson(std::string& out, bool value) {
+    out += value ? "true" : "false";
+}
+
+void writeJson(std::string& out, int value) {
+    out += std::to_string(value);
+}
+
+void writeJson(std::string& out, float value) {
+    if (!std::isfinite(value))
+        value = 0.0f;
+    char buffer[32];
+    const auto result = std::to_chars(buffer, buffer + sizeof buffer, value);
+    out.append(buffer, result.ptr);
+}
+
+void writeJson(std::string& out, const Color& value) {
+    out += '[';
+    writeJson(out, value.r);
+    out += ", ";
+    writeJson(out, value.g);
+    out += ", ";
+    writeJson(out, value.b);
+    out += ", ";
+    writeJson(out, value.a);
+    out += ']';
+}
+
+void writeJson(std::string& out, const std::vector<int>& value) {
+    out += '[';
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        if (i)
+            out += ", ";
+        writeJson(out, value[i]);
+    }
+    out += ']';
+}
+
+const char* modeName(BindMode mode) {
+    return mode == BindMode::Hold ? "hold" : mode == BindMode::Always ? "always" : "toggle";
+}
+
+void writeJson(std::string& out, const Binding& value) {
+    out += "{\"key\": ";
+    writeJson(out, std::string(value.key == ImGuiKey_None ? "None" : ImGui::GetKeyName(value.key)));
+    out += ", \"mode\": ";
+    writeJson(out, std::string(modeName(value.mode)));
+    out += '}';
+}
+
+bool readJson(const Json& json, bool& value) {
+    if (json.kind != Json::Kind::Bool)
+        return false;
+    value = json.boolean;
+    return true;
+}
+
+bool readJson(const Json& json, int& value) {
+    if (json.kind != Json::Kind::Number || !std::isfinite(json.number))
+        return false;
+    value = int(std::llround(std::clamp(json.number, -2147483647.0, 2147483647.0)));
+    return true;
+}
+
+bool readJson(const Json& json, float& value) {
+    if (json.kind != Json::Kind::Number || !std::isfinite(json.number))
+        return false;
+    value = float(std::clamp(json.number, -3.0e38, 3.0e38));
+    return true;
+}
+
+bool readJson(const Json& json, std::string& value) {
+    if (json.kind != Json::Kind::Text)
+        return false;
+    value = json.text;
+    return true;
+}
+
+bool readJson(const Json& json, Color& value) {
+    if (json.kind != Json::Kind::Array || json.items.size() < 3 || json.items.size() > 4)
+        return false;
+    float channels[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    for (std::size_t i = 0; i < json.items.size(); ++i) {
+        if (!readJson(json.items[i], channels[i]))
+            return false;
+        channels[i] = std::clamp(channels[i], 0.0f, 1.0f);
+    }
+    value = {channels[0], channels[1], channels[2], channels[3]};
+    return true;
+}
+
+bool readJson(const Json& json, std::vector<int>& value) {
+    if (json.kind != Json::Kind::Array)
+        return false;
+    std::vector<int> result;
+    for (const Json& item : json.items) {
+        int number = 0;
+        if (!readJson(item, number))
+            return false;
+        result.push_back(number);
+    }
+    value = std::move(result);
+    return true;
+}
+
+bool readJson(const Json& json, Binding& value) {
+    if (json.kind != Json::Kind::Object)
+        return false;
+    const Json* key = json.find("key");
+    const Json* mode = json.find("mode");
+    if (!key || key->kind != Json::Kind::Text)
+        return false;
+    Binding result;
+    result.mode = value.mode;
+    if (mode && mode->kind == Json::Kind::Text)
+        result.mode = mode->text == "hold" ? BindMode::Hold : mode->text == "always" ? BindMode::Always : BindMode::Toggle;
+    if (key->text != "None") {
+        result.key = ImGuiKey_None;
+        for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; ++k)
+            if (key->text == ImGui::GetKeyName(ImGuiKey(k))) {
+                result.key = ImGuiKey(k);
+                break;
+            }
+        if (result.key == ImGuiKey_None)
+            return false;
+    }
+    value = result;
+    return true;
+}
+
+struct JsonParser {
+    const char* p;
+    const char* end;
+    int depth = 0;
+
+    void space() {
+        while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t'))
+            ++p;
+    }
+
+    bool literal(const char* word) {
+        const std::size_t length = std::strlen(word);
+        if (std::size_t(end - p) < length || std::strncmp(p, word, length) != 0)
+            return false;
+        p += length;
+        return true;
+    }
+
+    bool string(std::string& out) {
+        if (p >= end || *p != '"')
+            return false;
+        ++p;
+        while (p < end && *p != '"') {
+            const char c = *p++;
+            if (c != '\\') {
+                out += c;
+                continue;
+            }
+            if (p >= end)
+                return false;
+            const char escape = *p++;
+            switch (escape) {
+            case '"': out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/': out += '/'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                if (end - p < 4)
+                    return false;
+                unsigned code = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const char h = *p++;
+                    code <<= 4;
+                    if (h >= '0' && h <= '9')
+                        code |= unsigned(h - '0');
+                    else if (h >= 'a' && h <= 'f')
+                        code |= unsigned(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F')
+                        code |= unsigned(h - 'A' + 10);
+                    else
+                        return false;
+                }
+                if (code < 0x80) {
+                    out += char(code);
+                } else if (code < 0x800) {
+                    out += char(0xC0 | (code >> 6));
+                    out += char(0x80 | (code & 0x3F));
+                } else {
+                    out += char(0xE0 | (code >> 12));
+                    out += char(0x80 | ((code >> 6) & 0x3F));
+                    out += char(0x80 | (code & 0x3F));
+                }
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+        if (p >= end)
+            return false;
+        ++p;
+        return true;
+    }
+
+    bool value(Json& out) {
+        if (++depth > 64)
+            return false;
+        space();
+        if (p >= end)
+            return false;
+        if (*p == '{') {
+            ++p;
+            out.kind = Json::Kind::Object;
+            space();
+            if (p < end && *p == '}') {
+                ++p;
+            } else {
+                for (;;) {
+                    space();
+                    std::string key;
+                    if (!string(key))
+                        return false;
+                    space();
+                    if (p >= end || *p != ':')
+                        return false;
+                    ++p;
+                    Json item;
+                    if (!value(item))
+                        return false;
+                    out.fields.emplace_back(std::move(key), std::move(item));
+                    space();
+                    if (p < end && *p == ',') {
+                        ++p;
+                        continue;
+                    }
+                    if (p < end && *p == '}') {
+                        ++p;
+                        break;
+                    }
+                    return false;
+                }
+            }
+        } else if (*p == '[') {
+            ++p;
+            out.kind = Json::Kind::Array;
+            space();
+            if (p < end && *p == ']') {
+                ++p;
+            } else {
+                for (;;) {
+                    Json item;
+                    if (!value(item))
+                        return false;
+                    out.items.push_back(std::move(item));
+                    space();
+                    if (p < end && *p == ',') {
+                        ++p;
+                        continue;
+                    }
+                    if (p < end && *p == ']') {
+                        ++p;
+                        break;
+                    }
+                    return false;
+                }
+            }
+        } else if (*p == '"') {
+            out.kind = Json::Kind::Text;
+            if (!string(out.text))
+                return false;
+        } else if (literal("true")) {
+            out.kind = Json::Kind::Bool;
+            out.boolean = true;
+        } else if (literal("false")) {
+            out.kind = Json::Kind::Bool;
+        } else if (literal("null")) {
+            out.kind = Json::Kind::Null;
+        } else {
+            const char* start = p;
+            while (p < end && std::strchr("+-0123456789.eE", *p))
+                ++p;
+            if (p == start)
+                return false;
+            const char* first = *start == '+' ? start + 1 : start;
+            const auto result = std::from_chars(first, p, out.number);
+            if (result.ec != std::errc() || result.ptr != p)
+                return false;
+            out.kind = Json::Kind::Number;
+        }
+        --depth;
+        return true;
+    }
+};
+
+bool parseJson(const std::string& text, Json& out) {
+    JsonParser parser{text.data(), text.data() + text.size()};
+    if (!parser.value(out))
+        return false;
+    parser.space();
+    return parser.p == parser.end;
+}
+
+template <class T>
+void persistAt(Registry& registry, const std::string& path, const std::shared_ptr<State<T>>& state, std::function<T(const T&)> sanitize = {}) {
+    Persisted entry;
+    entry.key = uniqueKey(registry, path);
+    const std::weak_ptr<State<T>> weak = state;
+    entry.alive = [weak] {
+        const auto locked = weak.lock();
+        return locked && locked->persistent;
+    };
+    entry.write = [weak](std::string& out) {
+        if (const auto locked = weak.lock())
+            writeJson(out, locked->value);
+    };
+    entry.read = [weak, sanitize](const Json& json) {
+        const auto locked = weak.lock();
+        if (!locked)
+            return false;
+        T value = locked->value;
+        if (!readJson(json, value))
+            return false;
+        locked->assign(sanitize ? sanitize(value) : value);
+        return true;
+    };
+    entry.reset = [weak] {
+        if (const auto locked = weak.lock())
+            locked->assign(locked->initial);
+    };
+    registry.persisted.push_back(std::move(entry));
+}
+
+template <class T>
+void persist(GroupData& group, const std::string& label, const char* fallback, const std::shared_ptr<State<T>>& state, std::function<T(const T&)> sanitize = {}) {
+    persistAt(*group.registry, joinPath(group.path, label.empty() ? std::string(fallback) : label), state, std::move(sanitize));
 }
 
 std::shared_ptr<BindEntry> makeBinding(Registry& registry, Binding value, const std::shared_ptr<Flags>& owner) {
@@ -2355,6 +3091,8 @@ Toggle Group::addToggle(ToggleConfig config) {
     node->state = makeState<bool>(node, config.value);
     node->tooltip = std::move(config.tooltip);
     node->registry = data_->registry;
+    node->path = joinPath(data_->path, config.label.empty() ? std::string("toggle") : config.label);
+    persistAt(*data_->registry, node->path, node->state);
     return Toggle(node->state, node);
 }
 
@@ -2363,6 +3101,7 @@ Keybind Toggle::addKeybind(Binding binding) const {
     auto entry = makeBinding(*node->registry, binding, node->flags);
     entry->target = node->state;
     node->keys.push_back(entry);
+    persistAt(*node->registry, node->path + "/key", entry->binding);
     return Keybind(entry->binding, entry->active);
 }
 
@@ -2372,6 +3111,7 @@ Value<Color> Toggle::addColor(Color color) const {
     state->value = color;
     state->initial = color;
     node->colors.push_back(state);
+    persistAt(*node->registry, node->path + "/colour", state);
     return Value<Color>(state);
 }
 
@@ -2380,6 +3120,7 @@ Group& Toggle::children() const {
     if (!node->childrenGroup) {
         node->children = std::make_shared<GroupData>();
         node->children->registry = node->registry;
+        node->children->path = node->path;
         node->childrenGroup = std::make_unique<Group>(node->children);
     }
     return *node->childrenGroup;
@@ -2390,6 +3131,7 @@ Group& Toggle::options() const {
     if (!node->optionsGroup) {
         node->options = std::make_shared<GroupData>();
         node->options->registry = node->registry;
+        node->options->path = node->path + "/options";
         node->optionsGroup = std::make_unique<Group>(node->options);
     }
     return *node->optionsGroup;
@@ -2405,6 +3147,7 @@ Value<int> Toggle::addStepper(StepperConfig config) const {
     part.high = config.max;
     part.step = config.step;
     node->steppers.push_back(part);
+    persistAt<int>(*node->registry, node->path + "/stepper", part.state, [low = config.min, high = config.max](const int& v) { return std::clamp(v, low, std::max(low, high)); });
     return Value<int>(part.state);
 }
 
@@ -2414,6 +3157,7 @@ Value<int> Group::addStepper(StepperConfig config) {
     node->part.low = config.min;
     node->part.high = config.max;
     node->part.step = config.step;
+    persist<int>(*data_, config.label, "stepper", node->part.state, [low = config.min, high = config.max](const int& v) { return std::clamp(v, low, std::max(low, high)); });
     return Value<int>(node->part.state);
 }
 
@@ -2428,6 +3172,11 @@ Value<int> Group::addSliderInt(SliderIntConfig config) {
     node->showRange = config.showRange;
     node->valueBelow = config.valueBelow;
     node->fillFromZero = config.fillFromZero;
+    const std::weak_ptr<SliderNode<int>> weak = node;
+    persist<int>(*data_, config.label, "slider", node->state, [weak](const int& v) {
+        const auto locked = weak.lock();
+        return locked ? locked->quantize(double(v)) : v;
+    });
     return Value<int>(node->state);
 }
 
@@ -2443,6 +3192,11 @@ Value<float> Group::addSliderFloat(SliderFloatConfig config) {
     node->showRange = config.showRange;
     node->valueBelow = config.valueBelow;
     node->fillFromZero = config.fillFromZero;
+    const std::weak_ptr<SliderNode<float>> weak = node;
+    persist<float>(*data_, config.label, "slider", node->state, [weak](const float& v) {
+        const auto locked = weak.lock();
+        return locked ? locked->quantize(double(v)) : v;
+    });
     return Value<float>(node->state);
 }
 
@@ -2457,6 +3211,11 @@ Value<int> Group::addDropdown(DropdownConfig config) {
     auto node = makeNode<State<int>, DropdownNode>(*data_, config.label, config.enabled);
     node->single = makeState<int>(node, config.selected);
     node->items = std::move(config.items);
+    const std::weak_ptr<DropdownNode> weak = node;
+    persist<int>(*data_, node->flags->label, "dropdown", node->single, [weak](const int& v) {
+        const auto locked = weak.lock();
+        return locked ? std::clamp(v, 0, std::max(int(locked->items.size()) - 1, 0)) : v;
+    });
     return Value<int>(node->single);
 }
 
@@ -2465,18 +3224,31 @@ Value<std::vector<int>> Group::addMultiDropdown(MultiDropdownConfig config) {
     std::sort(config.selected.begin(), config.selected.end());
     node->multi = makeState<std::vector<int>>(node, config.selected);
     node->items = std::move(config.items);
+    const std::weak_ptr<DropdownNode> weak = node;
+    persist<std::vector<int>>(*data_, node->flags->label, "dropdown", node->multi, [weak](const std::vector<int>& v) {
+        const auto locked = weak.lock();
+        std::vector<int> result;
+        for (const int index : v)
+            if (locked && index >= 0 && index < int(locked->items.size()))
+                result.push_back(index);
+        std::sort(result.begin(), result.end());
+        result.erase(std::unique(result.begin(), result.end()), result.end());
+        return result;
+    });
     return Value<std::vector<int>>(node->multi);
 }
 
 Value<Color> Group::addColor(ColorConfig config) {
     auto node = makeNode<State<Color>, ColorNode>(*data_, config.label, config.enabled);
     node->state = makeState<Color>(node, config.value);
+    persist(*data_, config.label, "colour", node->state);
     return Value<Color>(node->state);
 }
 
 Keybind Group::addKeybind(KeybindConfig config) {
     auto node = makeNode<Flags, KeybindNode>(*data_, config.label, config.enabled);
     node->entry = makeBinding(*data_->registry, config.value, node->flags);
+    persist(*data_, config.label, "key", node->entry->binding);
     return Keybind(node->entry->binding, node->entry->active);
 }
 
@@ -2488,6 +3260,8 @@ Value<std::string> Group::addTextInput(TextInputConfig config) {
     node->placeholder = std::move(config.placeholder);
     node->icon = config.icon;
     node->password = config.password;
+    node->state->persistent = !config.password;
+    persist(*data_, config.label.empty() ? config.placeholder : config.label, "text", node->state);
     return Value<std::string>(node->state);
 }
 
@@ -2501,6 +3275,11 @@ List Group::addList(ListConfig config) {
     node->rowSize = std::max(config.rowHeight, listRowHeight);
     node->searchable = config.searchable;
     node->framed = config.framed;
+    const std::weak_ptr<ListNode> weak = node;
+    persist<int>(*data_, config.placeholder, "list", node->state, [weak](const int& v) {
+        const auto locked = weak.lock();
+        return locked ? std::clamp(v, 0, std::max(int(locked->items.size()) - 1, 0)) : v;
+    });
     return List(node->state, node);
 }
 
@@ -2586,8 +3365,65 @@ Group& Group::addCollapsible(CollapsibleConfig config) {
     auto node = makeNode<State<bool>, ToggleNode>(*data_, config.label, true);
     node->state = makeState<bool>(node, config.open);
     node->registry = data_->registry;
+    node->path = joinPath(data_->path, config.label);
     node->checkable = false;
     return Toggle(node->state, node).children();
+}
+
+void buildTree(GroupData& group, const std::string& base, std::vector<TreeItem>& source, std::vector<TreeEntry>& target) {
+    for (TreeItem& item : source) {
+        TreeEntry entry;
+        entry.label = item.label;
+        entry.path = joinPath(base, item.label);
+        entry.open = item.open;
+        if (item.children.empty()) {
+            entry.colour = std::make_shared<State<Color>>();
+            entry.colour->label = item.label;
+            entry.colour->value = item.color;
+            entry.colour->initial = item.color;
+            persistAt(*group.registry, joinPath(group.path, entry.path), entry.colour);
+        } else {
+            buildTree(group, entry.path, item.children, entry.children);
+        }
+        target.push_back(std::move(entry));
+    }
+}
+
+void treePaths(const std::vector<TreeEntry>& level, std::vector<std::string>& out) {
+    for (const TreeEntry& entry : level) {
+        if (entry.colour)
+            out.push_back(entry.path);
+        treePaths(entry.children, out);
+    }
+}
+
+Tree Group::addTree(TreeConfig config) {
+    auto node = makeNode<Flags, TreeNode>(*data_, std::string("tree"), true);
+    node->visibleRows = std::max(config.visibleRows, 1);
+    buildTree(*data_, std::string(), config.items, node->items);
+    return Tree(node);
+}
+
+Value<Color> Tree::color(const std::string& path) const {
+    auto node = std::static_pointer_cast<TreeNode>(node_);
+    TreeEntry* entry = node->find(node->items, path);
+    return entry && entry->colour ? Value<Color>(entry->colour) : Value<Color>(std::make_shared<State<Color>>());
+}
+
+std::vector<std::string> Tree::paths() const {
+    std::vector<std::string> out;
+    treePaths(std::static_pointer_cast<TreeNode>(node_)->items, out);
+    return out;
+}
+
+Roster Group::addRoster(std::vector<std::string> names) {
+    auto node = makeNode<Flags, RosterNode>(*data_, std::string(), true);
+    node->names = std::move(names);
+    return Roster(node->flags, node);
+}
+
+void Roster::setNames(std::vector<std::string> names) const {
+    std::static_pointer_cast<RosterNode>(node_)->names = std::move(names);
 }
 
 Section::Section(std::shared_ptr<SectionData> data) : Group(data->body), section_(std::move(data)) {}
@@ -2614,6 +3450,10 @@ Section& Page::addSection(SectionConfig config) {
     auto section = std::make_shared<SectionData>();
     section->body = std::make_shared<GroupData>();
     section->body->registry = data_->registry;
+    std::string name = config.title;
+    for (const std::string& label : config.panes)
+        name += (name.empty() ? "" : "+") + label;
+    section->body->path = joinPath(data_->path, name.empty() ? std::string("section") : name);
     section->title = std::move(config.title);
     section->column = config.column;
     section->fullWidth = config.fullWidth;
@@ -2621,9 +3461,14 @@ Section& Page::addSection(SectionConfig config) {
     for (std::string& label : config.panes) {
         auto pane = std::make_shared<GroupData>();
         pane->registry = data_->registry;
+        pane->path = joinPath(section->body->path, label);
         section->panes.push_back(pane);
         section->paneGroups.push_back(std::make_unique<Group>(pane));
         section->paneLabels.push_back(std::move(label));
+    }
+    if (!section->panes.empty()) {
+        const int count = int(section->panes.size());
+        persistAt<int>(*data_->registry, section->body->path + "/@pane", section->pane, [count](const int& v) { return std::clamp(v, 0, count - 1); });
     }
     data_->data.push_back(section);
     data_->sections.push_back(std::make_unique<Section>(section));
@@ -2641,12 +3486,14 @@ Tab::Tab(std::shared_ptr<TabData> data) : data_(std::move(data)) {}
 Page& Tab::addSubtab(std::string label, Icon icon) {
     if (data_->implicitPage) {
         data_->implicitPage = false;
+        data_->data.front()->path = joinPath(data_->path, label);
         data_->data.front()->label = std::move(label);
         data_->data.front()->icon = icon;
         return *data_->pages.front();
     }
     auto page = std::make_shared<PageData>();
     page->registry = data_->registry;
+    page->path = joinPath(data_->path, label);
     page->label = std::move(label);
     page->icon = icon;
     data_->data.push_back(page);
@@ -2676,16 +3523,61 @@ void Tab::setLabel(std::string label) {
     data_->label = std::move(label);
 }
 
+void persistWindow(Registry& registry, const std::shared_ptr<WindowData>& window) {
+    const std::weak_ptr<WindowData> weak = window;
+    Persisted place;
+    place.key = window->path + "/@position";
+    place.alive = [weak] {
+        const auto locked = weak.lock();
+        return locked && locked->config.draggable && !locked->implicitTab;
+    };
+    place.write = [weak](std::string& out) {
+        const auto locked = weak.lock();
+        out += '[';
+        writeJson(out, locked ? locked->position.x : 0.0f);
+        out += ", ";
+        writeJson(out, locked ? locked->position.y : 0.0f);
+        out += ']';
+    };
+    place.read = [weak](const Json& json) {
+        const auto locked = weak.lock();
+        float x = 0.0f;
+        float y = 0.0f;
+        if (!locked || json.kind != Json::Kind::Array || json.items.size() != 2 || !readJson(json.items[0], x) || !readJson(json.items[1], y))
+            return false;
+        locked->position = {std::floor(x), std::floor(y)};
+        locked->placed = true;
+        return true;
+    };
+    place.reset = [weak] {
+        if (const auto locked = weak.lock())
+            locked->placed = false;
+    };
+    registry.persisted.push_back(std::move(place));
+    if (window->panel)
+        return;
+    persistAt<int>(registry, window->path + "/@tab", window->selected, [weak](const int& v) {
+        const auto locked = weak.lock();
+        return locked ? std::clamp(v, 0, std::max(int(locked->data.size()) - 1, 0)) : v;
+    });
+}
+
 Window::Window(std::shared_ptr<WindowData> data) : data_(std::move(data)) {}
 
 Tab& Window::addTab(std::string label) {
     if (data_->implicitTab) {
         data_->implicitTab = false;
+        data_->data.front()->path = joinPath(data_->path, label);
         data_->data.front()->label = std::move(label);
         return *data_->tabs.front();
     }
     auto tab = std::make_shared<TabData>();
     tab->registry = data_->lib->registry;
+    tab->path = joinPath(data_->path, label);
+    persistAt<int>(*tab->registry, joinPath(tab->path, "@subtab"), tab->selected, [weak = std::weak_ptr<TabData>(tab)](const int& v) {
+        const auto locked = weak.lock();
+        return locked ? std::clamp(v, 0, std::max(int(locked->data.size()) - 1, 0)) : v;
+    });
     tab->label = std::move(label);
     data_->data.push_back(tab);
     data_->tabs.push_back(std::make_unique<Tab>(tab));
@@ -2754,6 +3646,22 @@ void Window::setResizable(bool resizable) {
     data_->config.resizable = resizable;
 }
 
+void Window::setTitleWave(bool wave) {
+    data_->config.titleWave = wave;
+}
+
+void Window::setTopmost(bool topmost) {
+    data_->config.topmost = topmost;
+}
+
+void Window::setSnap(float distance) {
+    data_->config.snap = std::max(distance, 0.0f);
+}
+
+void Window::recenter() {
+    data_->placed = false;
+}
+
 void Window::onClose(std::function<void()> callback) {
     data_->closed = std::move(callback);
 }
@@ -2785,6 +3693,19 @@ void Panel::setPosition(Vec2 position) {
     window_->placed = true;
 }
 
+void Panel::setOpacity(float opacity) {
+    window_->config.opacity = std::clamp(opacity, 0.0f, 1.0f);
+}
+
+void Panel::resetPosition() {
+    window_->position = {window_->config.position.x, window_->config.position.y};
+    window_->placed = true;
+}
+
+bool Panel::visible() const {
+    return window_->config.visible;
+}
+
 Library::Library() : data_(std::make_shared<LibraryData>()) {}
 
 Library::~Library() {
@@ -2799,20 +3720,59 @@ bool Library::initialize(LibraryConfig config) {
     ImGuiIO& io = ImGui::GetIO();
     if ((!data_->fonts.regular || !data_->fonts.bold) && !io.Fonts->IsBuilt()) {
         const std::string directory = data_->config.fontDirectory.empty() ? systemFontDirectory() : data_->config.fontDirectory;
-        const float size = std::floor(assets::fontSize * data_->config.scale + 0.5f);
-        if (!directory.empty()) {
+        if (!directory.empty() && !data_->fonts.regular && !data_->fonts.bold) {
             if (io.Fonts->Fonts.empty())
                 io.Fonts->AddFontDefault();
-            if (!data_->fonts.regular) {
-                data_->fonts.regular = loadFont(directory, assets::regularFontFile, size);
-                data_->ownsRegular = data_->fonts.regular != nullptr;
+            std::vector<float> scales = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f};
+            if (std::find(scales.begin(), scales.end(), data_->config.scale) == scales.end())
+                scales.push_back(data_->config.scale);
+            for (const float scale : scales) {
+                const float size = std::floor(assets::fontSize * scale + 0.5f);
+                FontSet set{scale, loadFont(directory, assets::regularFontFile, size), loadFont(directory, assets::boldFontFile, size)};
+                if (set.regular && set.bold)
+                    data_->fontSets.push_back(set);
             }
-            if (!data_->fonts.bold) {
-                data_->fonts.bold = loadFont(directory, assets::boldFontFile, size);
-                data_->ownsBold = data_->fonts.bold != nullptr;
-            }
+            for (const FontSet& set : data_->fontSets)
+                if (set.scale == data_->config.scale) {
+                    data_->fonts = {set.regular, set.bold};
+                    data_->ownsRegular = data_->ownsBold = true;
+                }
         }
     }
+    LibraryData* lib = data_.get();
+    const auto point = [lib](const char* key, ImVec2 LibraryData::*member, bool watermark) {
+        Persisted entry;
+        entry.key = key;
+        entry.alive = [] { return true; };
+        entry.write = [lib, member, watermark](std::string& out) {
+            const ImVec2 value = watermark ? ImVec2(lib->watermark.position.x, lib->watermark.position.y) : lib->*member;
+            out += '[';
+            writeJson(out, value.x);
+            out += ", ";
+            writeJson(out, value.y);
+            out += ']';
+        };
+        entry.read = [lib, member, watermark](const Json& json) {
+            float x = 0.0f;
+            float y = 0.0f;
+            if (json.kind != Json::Kind::Array || json.items.size() != 2 || !readJson(json.items[0], x) || !readJson(json.items[1], y))
+                return false;
+            if (watermark)
+                lib->watermark.position = {x, y};
+            else
+                lib->*member = {x, y};
+            return true;
+        };
+        entry.reset = [lib, member, watermark] {
+            if (watermark)
+                lib->watermark.position = {-1.0f, -1.0f};
+            else
+                lib->*member = {-1.0f, -1.0f};
+        };
+        lib->registry->persisted.push_back(std::move(entry));
+    };
+    point("overlays/watermark/@position", &LibraryData::noteAnchor, true);
+    point("overlays/notifications/@anchor", &LibraryData::noteAnchor, false);
     data_->ready = true;
     return true;
 }
@@ -2837,7 +3797,9 @@ Window& Library::createWindow(WindowConfig config) {
     window->selected->value = config.selectedTab;
     window->selected->initial = config.selectedTab;
     window->shownTab = config.selectedTab;
+    window->path = uniqueKey(*data_->registry, config.title.empty() ? std::string("window") : config.title);
     window->config = std::move(config);
+    persistWindow(*data_->registry, window);
     data_->data.push_back(window);
     data_->windows.push_back(std::make_unique<Window>(window));
     return *data_->windows.back();
@@ -2856,6 +3818,9 @@ Panel& Library::createPanel(PanelConfig config) {
     window->config.draggable = config.draggable;
     window->config.resizable = false;
     window->visibility = config.visible ? 1.0f : 0.0f;
+    window->path = uniqueKey(*data_->registry, window->config.title.empty() ? std::string("panel") : window->config.title);
+    window->panelBody->path = window->path;
+    persistWindow(*data_->registry, window);
     data_->data.push_back(window);
     data_->panels.push_back(std::make_unique<Panel>(window));
     return *data_->panels.back();
@@ -2874,10 +3839,212 @@ void Library::setWatermark(WatermarkConfig config) {
     data_->hasWatermark = true;
 }
 
+WatermarkConfig& Library::watermark() {
+    return data_->watermark;
+}
+
+void Library::setNotificationHandle(bool visible) {
+    data_->noteHandle = visible;
+}
+
+void Library::resetNotificationAnchor() {
+    data_->noteAnchor = {-1.0f, -1.0f};
+}
+
+void Library::setTooltips(bool enabled) {
+    data_->tooltips = enabled;
+}
+
+void Library::setConfirmScaryButtons(bool enabled) {
+    data_->confirmScary = enabled;
+}
+
 void Library::notify(Notification notification) {
     Toast toast;
     toast.note = std::move(notification);
     data_->toasts.push_back(std::move(toast));
+}
+
+std::filesystem::path pathFromUtf8(const std::string& value) {
+#if defined(__cpp_char8_t)
+    return std::filesystem::path(std::u8string(value.begin(), value.end()));
+#else
+    return std::filesystem::u8path(value);
+#endif
+}
+
+std::string utf8FromPath(const std::filesystem::path& value) {
+#if defined(__cpp_char8_t)
+    const std::u8string text = value.u8string();
+    return std::string(text.begin(), text.end());
+#else
+    return value.u8string();
+#endif
+}
+
+bool validConfigName(const std::string& name) {
+    if (name.empty() || name.size() > 160 || name.front() == '/' || name.back() == '/' || name.find("//") != std::string::npos)
+        return false;
+    std::size_t start = 0;
+    while (start <= name.size()) {
+        const std::size_t stop = std::min(name.find('/', start), name.size());
+        const std::string part = name.substr(start, stop - start);
+        if (part.empty() || part == "." || part == ".." || part.back() == '.' || part.back() == ' ')
+            return false;
+        start = stop + 1;
+    }
+    for (const unsigned char c : name)
+        if (c < 0x20 || std::strchr("<>:\"\\|?*", c))
+            return false;
+    return true;
+}
+
+std::filesystem::path configFile(const LibraryData& lib, const std::string& name) {
+    if (!validConfigName(name))
+        return {};
+    return pathFromUtf8(lib.config.configDirectory.empty() ? std::string("configs") : lib.config.configDirectory) / pathFromUtf8(name + ".json");
+}
+
+bool readFile(const std::filesystem::path& file, std::string& out) {
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream)
+        return false;
+    std::ostringstream buffer;
+    buffer << stream.rdbuf();
+    out = buffer.str();
+    return !stream.bad();
+}
+
+bool configValues(const std::string& text, Json& root, const Json*& values) {
+    if (!parseJson(text, root) || root.kind != Json::Kind::Object)
+        return false;
+    values = root.find("values");
+    return values && values->kind == Json::Kind::Object;
+}
+
+std::string Library::exportConfig(const std::string& filter) const {
+    std::string out = "{\n  \"blossom\": 1,\n  \"values\": {";
+    bool first = true;
+    for (const Persisted& entry : data_->registry->persisted) {
+        if (!entry.alive() || (!filter.empty() && entry.key.compare(0, filter.size(), filter) != 0))
+            continue;
+        out += first ? "\n    " : ",\n    ";
+        first = false;
+        writeJson(out, entry.key);
+        out += ": ";
+        entry.write(out);
+    }
+    out += first ? "}\n}\n" : "\n  }\n}\n";
+    return out;
+}
+
+bool Library::importConfig(const std::string& text) {
+    Json root;
+    const Json* values = nullptr;
+    if (!configValues(text, root, values))
+        return false;
+    std::unordered_map<std::string, const Json*> lookup;
+    for (const auto& field : values->fields)
+        lookup[field.first] = &field.second;
+    for (Persisted& entry : data_->registry->persisted) {
+        if (!entry.alive())
+            continue;
+        const auto found = lookup.find(entry.key);
+        if (found != lookup.end())
+            entry.read(*found->second);
+    }
+    return true;
+}
+
+void Library::resetConfig(const std::string& filter) {
+    for (Persisted& entry : data_->registry->persisted)
+        if (entry.alive() && (filter.empty() || entry.key.compare(0, filter.size(), filter) == 0))
+            entry.reset();
+}
+
+bool Library::saveConfig(const std::string& name, const std::string& filter) const {
+    const std::filesystem::path file = configFile(*data_, name);
+    if (file.empty())
+        return false;
+    std::error_code error;
+    std::filesystem::create_directories(file.parent_path(), error);
+    std::filesystem::path temporary = file;
+    temporary += ".tmp";
+    {
+        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        if (!stream)
+            return false;
+        const std::string text = exportConfig(filter);
+        stream.write(text.data(), std::streamsize(text.size()));
+        if (!stream)
+            return false;
+    }
+    std::filesystem::rename(temporary, file, error);
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        return false;
+    }
+    return true;
+}
+
+bool Library::loadConfig(const std::string& name) {
+    const std::filesystem::path file = configFile(*data_, name);
+    std::string text;
+    return !file.empty() && readFile(file, text) && importConfig(text);
+}
+
+bool Library::checkConfig(const std::string& name) const {
+    const std::filesystem::path file = configFile(*data_, name);
+    std::string text;
+    Json root;
+    const Json* values = nullptr;
+    return !file.empty() && readFile(file, text) && configValues(text, root, values);
+}
+
+bool Library::configExists(const std::string& name) const {
+    const std::filesystem::path file = configFile(*data_, name);
+    std::error_code error;
+    return !file.empty() && std::filesystem::is_regular_file(file, error);
+}
+
+bool Library::deleteConfig(const std::string& name) const {
+    const std::filesystem::path file = configFile(*data_, name);
+    std::error_code error;
+    return !file.empty() && std::filesystem::remove(file, error) && !error;
+}
+
+bool Library::renameConfig(const std::string& from, const std::string& to) const {
+    const std::filesystem::path source = configFile(*data_, from);
+    const std::filesystem::path target = configFile(*data_, to);
+    std::error_code error;
+    if (source.empty() || target.empty() || !std::filesystem::is_regular_file(source, error) || std::filesystem::exists(target, error))
+        return false;
+    std::filesystem::create_directories(target.parent_path(), error);
+    std::filesystem::rename(source, target, error);
+    return !error;
+}
+
+std::vector<std::string> Library::listConfigs(const std::string& folder) const {
+    std::vector<std::string> names;
+    if (!folder.empty() && !validConfigName(folder))
+        return names;
+    std::filesystem::path directory = pathFromUtf8(data_->config.configDirectory.empty() ? std::string("configs") : data_->config.configDirectory);
+    if (!folder.empty())
+        directory /= pathFromUtf8(folder);
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        if (!it->is_regular_file(error) || it->path().extension() != ".json")
+            continue;
+        names.push_back(utf8FromPath(it->path().stem()));
+    }
+    std::sort(names.begin(), names.end(), [](const std::string& l, const std::string& r) {
+        return std::lexicographical_compare(l.begin(), l.end(), r.begin(), r.end(), [](unsigned char a, unsigned char b) { return std::tolower(a) < std::tolower(b); });
+    });
+    return names;
+}
+
+std::string Library::configDirectory() const {
+    return data_->config.configDirectory;
 }
 
 Theme& Library::theme() {
@@ -2888,37 +4055,53 @@ const Fonts& Library::fonts() const {
     return data_->fonts;
 }
 
+void Library::setScale(float scale) {
+    if (data_->fontSets.empty()) {
+        data_->config.scale = std::max(scale, 0.5f);
+        return;
+    }
+    const FontSet* best = &data_->fontSets.front();
+    for (const FontSet& set : data_->fontSets)
+        if (std::fabs(set.scale - scale) < std::fabs(best->scale - scale))
+            best = &set;
+    data_->config.scale = best->scale;
+    data_->fonts = {best->regular, best->bold};
+}
+
+float Library::scale() const {
+    return data_->config.scale;
+}
+
 void Library::render() {
     if (!data_->ready || !ImGui::GetCurrentContext())
         return;
     LibraryData& lib = *data_;
     lib.dt = ImGui::GetIO().DeltaTime;
     lib.time += double(lib.dt);
+    lib.effectTime += double(lib.dt) * double(std::max(lib.config.theme.shimmerSpeed, 0.0f));
     ++lib.frame;
     if (!lib.fitted) {
         lib.fitted = true;
-        const float unit = std::floor(lib.config.scale + 0.5f);
-        lib.patched = lib.config.scale == 1.0f;
-        if (lib.ownsRegular) {
-            ImFont* font = lib.fonts.regular;
-            fitGlyphs(font, unit, false);
-            nudgeGlyph(font, 'y', 0.0f, 5.0f * unit, -unit);
-            nudgeGlyph(font, 'W', 0.0f, 13.0f * unit);
-            nudgeGlyph(font, '\'', -unit, 0.0f);
-            nudgeGlyph(font, '(', -unit, 0.0f);
-            nudgeGlyph(font, ')', -unit, 0.0f);
-            nudgeGlyph(font, '+', unit, 0.0f);
-            nudgeGlyph(font, '_', -2.0f * unit, 0.0f);
-        }
-        if (lib.ownsBold) {
-            fitGlyphs(lib.fonts.bold, unit, true);
-            nudgeGlyph(lib.fonts.bold, '@', -unit, 0.0f);
-            nudgeGlyph(lib.fonts.bold, '_', -2.0f * unit, 0.0f);
-        }
-        if (lib.patched)
+        lib.patched = false;
+        for (const FontSet& set : lib.fontSets) {
+            const float unit = std::max(std::floor(set.scale + 0.5f), 1.0f);
+            fitGlyphs(set.regular, unit, false);
+            nudgeGlyph(set.regular, 'y', 0.0f, 5.0f * unit, -unit);
+            nudgeGlyph(set.regular, 'W', 0.0f, 13.0f * unit);
+            nudgeGlyph(set.regular, '\'', -unit, 0.0f);
+            nudgeGlyph(set.regular, '(', -unit, 0.0f);
+            nudgeGlyph(set.regular, ')', -unit, 0.0f);
+            nudgeGlyph(set.regular, '+', unit, 0.0f);
+            nudgeGlyph(set.regular, '_', -2.0f * unit, 0.0f);
+            fitGlyphs(set.bold, unit, true);
+            nudgeGlyph(set.bold, '@', -unit, 0.0f);
+            nudgeGlyph(set.bold, '_', -2.0f * unit, 0.0f);
+            if (set.scale != 1.0f)
+                continue;
+            lib.patched = true;
             for (const assets::GlyphPatch& patch : assets::glyphPatches)
-                if (patch.bold ? lib.ownsBold : lib.ownsRegular)
-                    nudgeGlyph(patch.bold ? lib.fonts.bold : lib.fonts.regular, static_cast<ImWchar>(patch.symbol), 0.0f, float(patch.width + 1));
+                nudgeGlyph(patch.bold ? set.bold : set.regular, static_cast<ImWchar>(patch.symbol), 0.0f, float(patch.width + 1));
+        }
     }
     updateBindings(lib);
     for (std::size_t i = 0; i < lib.data.size(); ++i)

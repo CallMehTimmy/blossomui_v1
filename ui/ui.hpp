@@ -61,7 +61,10 @@ enum class Icon {
     Caret,
     CaretUp,
     Person,
-    PersonSmall
+    PersonSmall,
+    Folder,
+    FolderOpen,
+    Pencil
 };
 
 namespace detail {
@@ -69,6 +72,7 @@ namespace detail {
 struct Flags {
     bool enabled = true;
     bool visible = true;
+    bool persistent = true;
     std::string label;
 };
 
@@ -112,6 +116,7 @@ public:
     void setEnabled(bool enabled) const { flags_->enabled = enabled; }
     void setVisible(bool visible) const { flags_->visible = visible; }
     void setLabel(std::string label) const { flags_->label = std::move(label); }
+    void setPersistent(bool persistent) const { flags_->persistent = persistent; }
     bool enabled() const { return flags_->enabled; }
     bool visible() const { return flags_->visible; }
     const std::string& label() const { return flags_->label; }
@@ -133,6 +138,7 @@ public:
     void setEnabled(bool enabled) const { state_->enabled = enabled; }
     void setVisible(bool visible) const { state_->visible = visible; }
     void setLabel(std::string label) const { state_->label = std::move(label); }
+    void setPersistent(bool persistent) const { state_->persistent = persistent; }
     bool enabled() const { return state_->enabled; }
     bool visible() const { return state_->visible; }
     const std::string& label() const { return state_->label; }
@@ -245,11 +251,24 @@ struct ListConfig {
     bool enabled = true;
 };
 
+struct TreeItem {
+    std::string label;
+    Color color;
+    std::vector<TreeItem> children;
+    bool open = false;
+};
+
+struct TreeConfig {
+    std::vector<TreeItem> items;
+    int visibleRows = 8;
+};
+
 struct ButtonConfig {
     std::string label;
     std::function<void()> onClick;
     ButtonStyle style = ButtonStyle::Normal;
     bool enabled = true;
+    bool scary = false;
 };
 
 struct LabelConfig {
@@ -332,6 +351,29 @@ private:
     std::shared_ptr<detail::Node> node_;
 };
 
+class Tree {
+public:
+    Tree() = default;
+    explicit Tree(std::shared_ptr<detail::Node> node) : node_(std::move(node)) {}
+
+    Value<Color> color(const std::string& path) const;
+    std::vector<std::string> paths() const;
+
+private:
+    std::shared_ptr<detail::Node> node_;
+};
+
+class Roster : public Item {
+public:
+    Roster() = default;
+    Roster(std::shared_ptr<detail::Flags> flags, std::shared_ptr<detail::Node> node) : Item(std::move(flags)), node_(std::move(node)) {}
+
+    void setNames(std::vector<std::string> names) const;
+
+private:
+    std::shared_ptr<detail::Node> node_;
+};
+
 class Label : public Item {
 public:
     Label() = default;
@@ -366,6 +408,8 @@ public:
     Item addImage(ImageConfig config);
     Item addCanvas(CanvasConfig config);
     Item addSeparator(bool accent = false);
+    Tree addTree(TreeConfig config);
+    Roster addRoster(std::vector<std::string> names);
     Item addSpacing(float height);
     Group& addCollapsible(CollapsibleConfig config);
 
@@ -431,6 +475,8 @@ struct WindowConfig {
     bool titleWave = true;
     bool controls = false;
     bool animated = true;
+    bool topmost = false;
+    float snap = 0.0f;
 };
 
 class Window {
@@ -452,6 +498,10 @@ public:
     void setColumns(int columns);
     void setDraggable(bool draggable);
     void setResizable(bool resizable);
+    void setTitleWave(bool wave);
+    void setTopmost(bool topmost);
+    void setSnap(float distance);
+    void recenter();
     void onClose(std::function<void()> callback);
 
     bool visible() const;
@@ -477,6 +527,9 @@ public:
     void setTitle(std::string title);
     void setVisible(bool visible);
     void setPosition(Vec2 position);
+    void setOpacity(float opacity);
+    void resetPosition();
+    bool visible() const;
 
 private:
     std::shared_ptr<detail::WindowData> window_;
@@ -488,6 +541,9 @@ struct WatermarkConfig {
     Corner corner = Corner::TopRight;
     Icon icon = Icon::Person;
     bool visible = true;
+    Vec2 position = {-1.0f, -1.0f};
+    float opacity = 1.0f;
+    bool draggable = true;
 };
 
 struct Notification {
@@ -513,11 +569,19 @@ struct Theme {
     Color control = {0.129f, 0.110f, 0.122f, 1.0f};
     Color field = {0.098f, 0.098f, 0.098f, 1.0f};
     Color outline = {0.0f, 0.0f, 0.0f, 1.0f};
+    Color popup = {0.090f, 0.086f, 0.090f, 1.0f};
     float sectionGap = 8.0f;
     float sectionPadding = 8.0f;
     float animationSpeed = 1.0f;
+    float shimmerSpeed = 1.0f;
+    float gridStrength = 1.0f;
+    float gradientDepth = 1.0f;
+    int rowContrast = 4;
+    bool animations = true;
     bool shimmer = true;
     bool grid = true;
+    bool panelGradient = true;
+    bool titleWave = true;
 };
 
 struct Fonts {
@@ -528,6 +592,7 @@ struct Fonts {
 struct LibraryConfig {
     Fonts fonts;
     std::string fontDirectory;
+    std::string configDirectory = "configs";
     float scale = 1.0f;
     Corner notificationCorner = Corner::BottomRight;
     Theme theme;
@@ -548,11 +613,30 @@ public:
     Panel& createPanel(PanelConfig config = {});
     Panel& createKeybindList(PanelConfig config = {});
     void setWatermark(WatermarkConfig config);
+    WatermarkConfig& watermark();
     void notify(Notification notification);
+    void setNotificationHandle(bool visible);
+    void resetNotificationAnchor();
+    void setTooltips(bool enabled);
+    void setConfirmScaryButtons(bool enabled);
 
     Theme& theme();
     const Fonts& fonts() const;
+    void setScale(float scale);
+    float scale() const;
     void render();
+
+    std::string exportConfig(const std::string& filter = {}) const;
+    bool importConfig(const std::string& text);
+    void resetConfig(const std::string& filter = {});
+    bool saveConfig(const std::string& name, const std::string& filter = {}) const;
+    bool loadConfig(const std::string& name);
+    bool checkConfig(const std::string& name) const;
+    bool configExists(const std::string& name) const;
+    bool deleteConfig(const std::string& name) const;
+    bool renameConfig(const std::string& from, const std::string& to) const;
+    std::vector<std::string> listConfigs(const std::string& folder = {}) const;
+    std::string configDirectory() const;
 
 private:
     std::shared_ptr<detail::LibraryData> data_;

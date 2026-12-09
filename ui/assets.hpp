@@ -314,6 +314,43 @@ inline constexpr IconBitmap icons[] = {
      "4ff4  "
      "bf4   "
      "84    "},
+    {Icon::FolderOpen, 13, 10, 3,
+     " 34442       "
+     "2bcefc6      "
+     "2deeefedccc  "
+     " eeffffeddc  "
+     " fd5555555532"
+     " e9eddeeeefdb"
+     " b6eeeffffed4"
+     " 6dfffffffeb "
+     " 8ffffffffe4 "
+     "1bffffffeec  "},
+    {Icon::Folder, 12, 11, 3,
+     "4bbdc7      "
+     "ffffff75543 "
+     "ffffffffffeb"
+     "ffffffffffee"
+     "ffffffeffefe"
+     "fffffffffeff"
+     "ffffffffffff"
+     "ffffffffffff"
+     "ffffffffffff"
+     "cffffffffffd"
+     "39aabaaaaa73"},
+    {Icon::Pencil, 14, 13, 2,
+     "        3293  "
+     "        3def6 "
+     "      226defd "
+     "      4fb4dfc "
+     "     3ebca6c  "
+     "    5f87ff8   "
+     "  25ea6efd2   "
+     "  4db6eff2    "
+     " 3eeeefc      "
+     " 5b4efa       "
+     "1996dd3       "
+     "1ceb92        "
+     "1221          "},
     {Icon::Caret, 5, 3, 6,
      "bfffb"
      " bff "
