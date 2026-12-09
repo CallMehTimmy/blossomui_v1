@@ -1,0 +1,2840 @@
+#include "ui.hpp"
+
+#include "assets.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cfloat>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
+#include <type_traits>
+#include <unordered_map>
+
+namespace ui {
+namespace detail {
+
+struct BindEntry {
+    std::shared_ptr<State<Binding>> binding;
+    std::shared_ptr<bool> active;
+    std::weak_ptr<State<bool>> target;
+    std::weak_ptr<Flags> owner;
+};
+
+struct Registry {
+    std::vector<std::weak_ptr<BindEntry>> bindings;
+    std::weak_ptr<BindEntry> listening;
+};
+
+struct Frame {
+    LibraryData* lib = nullptr;
+    WindowData* window = nullptr;
+    ImDrawList* dl = nullptr;
+    float scale = 1.0f;
+    float alpha = 1.0f;
+    int depth = 0;
+    bool enabled = true;
+    bool interactive = true;
+    float bleedLeft = 0.0f;
+    float bleedRight = 0.0f;
+    float bleedBottom = 0.0f;
+};
+
+struct Node {
+    std::shared_ptr<Flags> flags;
+    virtual ~Node() = default;
+    virtual float draw(Frame& f, ImVec2 pos, float width) = 0;
+};
+
+struct GroupData {
+    std::shared_ptr<Registry> registry;
+    std::vector<std::shared_ptr<Node>> nodes;
+    std::vector<std::unique_ptr<Group>> groups;
+};
+
+struct SectionData {
+    std::shared_ptr<GroupData> body;
+    std::vector<std::shared_ptr<GroupData>> panes;
+    std::vector<std::unique_ptr<Group>> paneGroups;
+    std::vector<std::string> paneLabels;
+    std::shared_ptr<State<int>> pane = std::make_shared<State<int>>();
+    std::string title;
+    int column = -1;
+    bool fullWidth = false;
+    bool framed = true;
+    bool visible = true;
+    float height = -1.0f;
+    float stretch = 0.0f;
+};
+
+struct PageData {
+    std::shared_ptr<Registry> registry;
+    std::vector<std::unique_ptr<Section>> sections;
+    std::vector<std::shared_ptr<SectionData>> data;
+    std::string label;
+    Icon icon = Icon::None;
+    float scroll = 0.0f;
+    float scrollTarget = 0.0f;
+    float contentHeight = 0.0f;
+    float thumbTop = 0.0f;
+    float thumbSize = 0.0f;
+    float trail = 0.0f;
+};
+
+struct TabData {
+    std::shared_ptr<Registry> registry;
+    std::vector<std::unique_ptr<Page>> pages;
+    std::vector<std::shared_ptr<PageData>> data;
+    std::shared_ptr<State<int>> selected = std::make_shared<State<int>>();
+    std::string label;
+    bool implicitPage = false;
+};
+
+struct WindowData {
+    LibraryData* lib = nullptr;
+    WindowConfig config;
+    std::vector<std::unique_ptr<Tab>> tabs;
+    std::vector<std::shared_ptr<TabData>> data;
+    std::shared_ptr<State<int>> selected = std::make_shared<State<int>>();
+    std::shared_ptr<GroupData> panelBody;
+    std::function<void()> closed;
+    Color accent;
+    bool customAccent = false;
+    bool implicitTab = false;
+    bool panel = false;
+    bool placed = false;
+    ImVec2 position = {0.0f, 0.0f};
+    ImVec2 size = {0.0f, 0.0f};
+    ImVec2 shownSize = {0.0f, 0.0f};
+    float visibility = 0.0f;
+    float bodyHeight = -1.0f;
+    int shownTab = 0;
+    int shownPage = 0;
+    float fade = 1.0f;
+    bool fadingOut = false;
+};
+
+struct Toast {
+    Notification note;
+    float age = 0.0f;
+    float shown = 0.0f;
+};
+
+struct AnimSlot {
+    float value = 0.0f;
+    int frame = 0;
+};
+
+struct LibraryData {
+    LibraryConfig config;
+    Fonts fonts;
+    std::shared_ptr<Registry> registry = std::make_shared<Registry>();
+    std::vector<std::unique_ptr<Window>> windows;
+    std::vector<std::unique_ptr<Panel>> panels;
+    std::vector<std::shared_ptr<WindowData>> data;
+    std::vector<Toast> toasts;
+    WatermarkConfig watermark;
+    bool hasWatermark = false;
+    std::unordered_map<ImGuiID, AnimSlot> anims;
+    std::string tooltip;
+    double time = 0.0;
+    float dt = 0.0f;
+    int frame = 0;
+    bool ready = false;
+    bool ownsRegular = false;
+    bool ownsBold = false;
+    bool dashed = false;
+};
+
+namespace {
+
+constexpr unsigned int freetypeMonoHinting = 1u << 4;
+constexpr unsigned int freetypeMonochrome = 1u << 7;
+
+constexpr float rowHeight = 15.0f;
+constexpr float checkSize = 9.0f;
+constexpr float frameSide = 9.0f;
+constexpr float titleBand = 22.0f;
+constexpr float tabHeight = 24.0f;
+constexpr float subtabHeight = 28.0f;
+constexpr float pageMargin = 6.0f;
+constexpr float sectionTitleRoom = 7.0f;
+constexpr float paneTabHeight = 16.0f;
+constexpr float swatchWidth = 20.0f;
+constexpr float swatchHeight = 10.0f;
+constexpr float listRowHeight = 14.0f;
+constexpr float lineHeight = 12.0f;
+constexpr float accentButtonRows[16][3] = {
+    {0.629f, 0.600f, 0.508f}, {0.987f, 1.336f, 1.803f}, {1.013f, 1.027f, 0.918f}, {1.000f, 1.000f, 0.852f},
+    {1.000f, 0.964f, 0.770f}, {0.982f, 0.918f, 0.705f}, {0.946f, 0.882f, 0.656f}, {0.933f, 0.864f, 0.623f},
+    {0.893f, 0.836f, 0.623f}, {0.879f, 0.809f, 0.574f}, {0.830f, 0.791f, 0.607f}, {0.817f, 0.773f, 0.541f},
+    {0.754f, 0.736f, 0.656f}, {0.741f, 0.718f, 0.590f}, {0.616f, 0.709f, 0.852f}, {0.585f, 0.645f, 0.721f}};
+
+float snap(const Frame& f, float value) {
+    return std::floor(value * f.scale + 0.5f);
+}
+
+Color mix(const Color& a, const Color& b, float t) {
+    return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t};
+}
+
+Color shade(const Color& c, float k) {
+    return {std::min(c.r * k, 1.0f), std::min(c.g * k, 1.0f), std::min(c.b * k, 1.0f), c.a};
+}
+
+Color grey(float v) {
+    return {v / 255.0f, v / 255.0f, v / 255.0f, 1.0f};
+}
+
+ImU32 pack(const Color& c, float alpha) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(c.r, c.g, c.b, c.a * alpha));
+}
+
+ImU32 ink(const Frame& f, const Color& c) {
+    return pack(c, f.alpha);
+}
+
+const Theme& theme(const Frame& f) {
+    return f.lib->config.theme;
+}
+
+Color accentOf(const Frame& f) {
+    return f.window && f.window->customAccent ? f.window->accent : theme(f).accent;
+}
+
+ImFont* regularFont(const Frame& f) {
+    return f.lib->fonts.regular ? f.lib->fonts.regular : ImGui::GetFont();
+}
+
+ImFont* boldFont(const Frame& f) {
+    return f.lib->fonts.bold ? f.lib->fonts.bold : regularFont(f);
+}
+
+ImVec2 measure(ImFont* font, const char* begin, const char* end = nullptr) {
+    return font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, begin, end);
+}
+
+void fill(const Frame& f, ImVec2 a, ImVec2 b, const Color& c) {
+    f.dl->AddRectFilled(a, b, ink(f, c));
+}
+
+void fillV(const Frame& f, ImVec2 a, ImVec2 b, const Color& top, const Color& bottom) {
+    const ImU32 t = ink(f, top);
+    const ImU32 u = ink(f, bottom);
+    f.dl->AddRectFilledMultiColor(a, b, t, t, u, u);
+}
+
+void fillH(const Frame& f, ImVec2 a, ImVec2 b, const Color& left, const Color& right) {
+    const ImU32 l = ink(f, left);
+    const ImU32 r = ink(f, right);
+    f.dl->AddRectFilledMultiColor(a, b, l, r, r, l);
+}
+
+void outline(const Frame& f, ImVec2 a, ImVec2 b, const Color& c) {
+    const float t = snap(f, 1.0f);
+    fill(f, a, {b.x, a.y + t}, c);
+    fill(f, {a.x, b.y - t}, b, c);
+    fill(f, {a.x, a.y + t}, {a.x + t, b.y - t}, c);
+    fill(f, {b.x - t, a.y + t}, {b.x, b.y - t}, c);
+}
+
+void plainText(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const char* begin, const char* end = nullptr) {
+    const float t = snap(f, 1.0f);
+    const ImU32 dark = pack({0.0f, 0.0f, 0.0f, 1.0f}, f.alpha * c.a);
+    for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+            if (dx != 0 || dy != 0)
+                f.dl->AddText(font, font->FontSize, {pos.x + float(dx) * t, pos.y + float(dy) * t}, dark, begin, end);
+    f.dl->AddText(font, font->FontSize, pos, ink(f, c), begin, end);
+}
+
+void text(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const char* begin, const char* end = nullptr) {
+    plainText(f, font, {pos.x - snap(f, 1.0f), pos.y}, c, begin, end);
+}
+
+void textCentred(const Frame& f, ImFont* font, float left, float right, float y, const Color& c, const std::string& value) {
+    const float width = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, value.c_str()).x;
+    plainText(f, font, {std::floor((left + right - width) * 0.5f), y}, c, value.c_str());
+}
+
+void text(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const std::string& value) {
+    text(f, font, pos, c, value.c_str(), value.c_str() + value.size());
+}
+
+void textRight(const Frame& f, ImFont* font, float right, float y, const Color& c, const std::string& value) {
+    text(f, font, {right + snap(f, 2.0f) - measure(font, value.c_str()).x, y}, c, value);
+}
+
+float tightWidth(const Frame& f, ImFont* font, const std::string& value) {
+    float width = 0.0f;
+    for (char c : value) {
+        const ImFontGlyph* glyph = font->FindGlyph(static_cast<ImWchar>(static_cast<unsigned char>(c)));
+        const float ink = glyph ? glyph->X1 - glyph->X0 : 0.0f;
+        width += (ink > 0.0f ? ink : glyph ? glyph->AdvanceX : 0.0f) + snap(f, 1.0f);
+    }
+    return value.empty() ? 0.0f : width - snap(f, 1.0f);
+}
+
+void tightText(const Frame& f, ImFont* font, ImVec2 pos, const Color& c, const std::string& value) {
+    float pen = pos.x;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const ImFontGlyph* glyph = font->FindGlyph(static_cast<ImWchar>(static_cast<unsigned char>(value[i])));
+        const float ink = glyph ? glyph->X1 - glyph->X0 : 0.0f;
+        if (ink > 0.0f)
+            plainText(f, font, {pen - glyph->X0, pos.y}, c, value.c_str() + i, value.c_str() + i + 1);
+        pen += (ink > 0.0f ? ink : glyph ? glyph->AdvanceX : 0.0f) + snap(f, 1.0f);
+    }
+}
+
+std::string fit(ImFont* font, const std::string& value, float width) {
+    if (measure(font, value.c_str()).x <= width)
+        return value;
+    std::string out = value;
+    while (!out.empty() && measure(font, (out + "...").c_str()).x > width)
+        out.pop_back();
+    return out + "...";
+}
+
+std::vector<std::string> wrap(ImFont* font, const std::string& value, float width) {
+    std::vector<std::string> lines;
+    std::string line;
+    std::size_t at = 0;
+    while (at <= value.size()) {
+        std::size_t stop = value.find_first_of(" \n", at);
+        if (stop == std::string::npos)
+            stop = value.size();
+        const std::string word = value.substr(at, stop - at);
+        const std::string candidate = line.empty() ? word : line + " " + word;
+        if (!line.empty() && measure(font, candidate.c_str()).x > width) {
+            lines.push_back(line);
+            line = word;
+        } else {
+            line = candidate;
+        }
+        if (stop < value.size() && value[stop] == '\n') {
+            lines.push_back(line);
+            line.clear();
+        }
+        at = stop + 1;
+    }
+    if (!line.empty() || lines.empty())
+        lines.push_back(line);
+    return lines;
+}
+
+const assets::IconBitmap* findIcon(Icon icon) {
+    for (const assets::IconBitmap& bitmap : assets::icons)
+        if (bitmap.icon == icon)
+            return &bitmap;
+    return nullptr;
+}
+
+ImVec2 iconSize(const Frame& f, Icon icon) {
+    const assets::IconBitmap* bitmap = findIcon(icon);
+    return bitmap ? ImVec2(snap(f, float(bitmap->width)), snap(f, float(bitmap->height))) : ImVec2(0.0f, 0.0f);
+}
+
+void drawIcon(const Frame& f, Icon icon, ImVec2 pos, const Color& top, const Color& bottom) {
+    const assets::IconBitmap* bitmap = findIcon(icon);
+    if (!bitmap)
+        return;
+    const float unit = f.scale;
+    if (bitmap->toned) {
+        const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        const float base = 0.299f * bottom.r + 0.587f * bottom.g + 0.114f * bottom.b;
+        for (int y = 0; y < bitmap->height; ++y)
+            for (int x = 0; x < bitmap->width; ++x) {
+                const char* cell = bitmap->pixels + (y * bitmap->width + x) * 2;
+                const float luma = float(digit(cell[0]) * 16 + digit(cell[1])) / 255.0f;
+                if (luma <= 0.0f)
+                    continue;
+                const Color c = luma <= base ? shade(bottom, luma / std::max(base, 0.001f)) : mix(bottom, {1.0f, 1.0f, 1.0f, 1.0f}, (luma - base) / std::max(1.0f - base, 0.001f));
+                const ImVec2 a(std::floor(pos.x + x * unit), std::floor(pos.y + y * unit));
+                f.dl->AddRectFilled(a, {std::floor(pos.x + (x + 1) * unit), std::floor(pos.y + (y + 1) * unit)}, pack(c, f.alpha));
+            }
+        return;
+    }
+    for (int y = 0; y < bitmap->height; ++y) {
+        const Color rowColor = mix(top, bottom, bitmap->height > 1 ? float(y) / float(bitmap->height - 1) : 0.0f);
+        int x = 0;
+        while (x < bitmap->width) {
+            const char level = bitmap->pixels[y * bitmap->width + x];
+            int run = 1;
+            while (x + run < bitmap->width && bitmap->pixels[y * bitmap->width + x + run] == level)
+                ++run;
+            if (level != ' ') {
+                const float coverage = float(level <= '9' ? level - '0' : level - 'a' + 10) / 15.0f;
+                const ImVec2 a(std::floor(pos.x + x * unit), std::floor(pos.y + y * unit));
+                const ImVec2 b(std::floor(pos.x + (x + run) * unit), std::floor(pos.y + (y + 1) * unit));
+                f.dl->AddRectFilled(a, b, pack(rowColor, f.alpha * coverage));
+            }
+            x += run;
+        }
+    }
+}
+
+void drawIcon(const Frame& f, Icon icon, ImVec2 pos, const Color& c) {
+    drawIcon(f, icon, pos, c, c);
+}
+
+float animate(const Frame& f, ImGuiID id, float target, float duration) {
+    AnimSlot& slot = f.lib->anims[id];
+    if (slot.frame == 0)
+        slot.value = target;
+    slot.frame = f.lib->frame;
+    const float speed = std::max(theme(f).animationSpeed, 0.01f);
+    const float step = duration > 0.0f ? f.lib->dt * speed / duration : 1.0f;
+    if (slot.value < target)
+        slot.value = std::min(slot.value + step, target);
+    else
+        slot.value = std::max(slot.value - step, target);
+    return slot.value;
+}
+
+float approach(const Frame& f, ImGuiID id, float target, float rate) {
+    AnimSlot& slot = f.lib->anims[id];
+    if (slot.frame == 0)
+        slot.value = target;
+    slot.frame = f.lib->frame;
+    const float k = 1.0f - std::exp(-rate * f.lib->dt * std::max(theme(f).animationSpeed, 0.01f));
+    slot.value += (target - slot.value) * k;
+    if (std::fabs(target - slot.value) < 0.001f)
+        slot.value = target;
+    return slot.value;
+}
+
+struct Hit {
+    bool hovered = false;
+    bool held = false;
+    bool clicked = false;
+    bool rightClicked = false;
+};
+
+Hit hit(const Frame& f, const char* id, ImVec2 a, ImVec2 b) {
+    Hit result;
+    if (!f.enabled || !f.interactive || b.x - a.x < 1.0f || b.y - a.y < 1.0f)
+        return result;
+    ImGui::SetCursorScreenPos(a);
+    result.clicked = ImGui::InvisibleButton(id, {b.x - a.x, b.y - a.y});
+    result.hovered = ImGui::IsItemHovered();
+    result.held = ImGui::IsItemActive();
+    result.rightClicked = result.hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+    return result;
+}
+
+float highlight(const Frame& f, float x, float width) {
+    const float margin = snap(f, 52.0f);
+    const float sigma = snap(f, 18.0f);
+    const double cycle = (f.lib->time - 1.58) / 2.5;
+    const float centre = -margin + (width + 2.0f * margin) * float(cycle - std::floor(cycle));
+    return std::exp(-(x - centre) * (x - centre) / (2.0f * sigma * sigma));
+}
+
+float ripple(const Frame& f, float x) {
+    return 0.5f + 0.5f * std::sin(float(std::fmod(3.5 * f.lib->time, 6.283185307179586)) - 0.0712f * x / f.scale + 0.937f);
+}
+
+void accentLine(const Frame& f, ImVec2 a, float width, bool underline = false) {
+    if (width <= 0.0f)
+        return;
+    const Color accent = accentOf(f);
+    const Color white = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float t = snap(f, 1.0f);
+    const ImVec2 b(a.x + width, a.y + t);
+    if (!theme(f).shimmer) {
+        fill(f, a, b, accent);
+    } else {
+        const float step = snap(f, 4.0f);
+        const auto level = [&](float x) { return mix(accent, white, std::min(1.0f, 0.14f + 0.28f * ripple(f, x) + 0.42f * highlight(f, x, width))); };
+        for (float x = 0.0f; x < width; x += step) {
+            const float next = std::min(x + step, width);
+            fillH(f, {a.x + x, a.y}, {a.x + next, b.y}, level(x), level(next));
+        }
+    }
+    if (underline)
+        fill(f, {a.x, b.y}, {b.x, b.y + t}, {accent.r * 0.232f, accent.g * 0.136f, 0.0f, 1.0f});
+}
+
+void drawFrame(const Frame& f, ImVec2 a, ImVec2 b, float band, bool ruled) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    outline(f, a, b, th.frameEdge);
+    outline(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.outline);
+    outline(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.frameLine);
+    const float side = snap(f, frameSide);
+    const float top = snap(f, band) + 3 * t;
+    fill(f, {a.x + 3 * t, a.y + 3 * t}, {b.x - 3 * t, a.y + top}, th.frameFill);
+    fill(f, {a.x + 3 * t, b.y - side + 2 * t}, {b.x - 3 * t, b.y - 3 * t}, th.frameFill);
+    fill(f, {a.x + 3 * t, a.y + top}, {a.x + side - 2 * t, b.y - side + 2 * t}, th.frameFill);
+    fill(f, {b.x - side + 2 * t, a.y + top}, {b.x - 3 * t, b.y - side + 2 * t}, th.frameFill);
+    const ImVec2 ia(a.x + side - 2 * t, a.y + top);
+    const ImVec2 ib(b.x - side + 2 * t, b.y - side + 2 * t);
+    fill(f, {ia.x, ia.y + t}, {ia.x + t, ib.y}, th.frameLine);
+    fill(f, {ib.x - t, ia.y + t}, {ib.x, ib.y}, th.frameLine);
+    fill(f, {ia.x, ib.y - t}, {ib.x, ib.y}, th.frameLine);
+    if (ruled)
+        fill(f, {ia.x, ia.y}, {ib.x, ia.y + t}, th.frameLine);
+    outline(f, {ia.x + t, ia.y + (ruled ? t : 0.0f)}, {ib.x - t, ib.y - t}, th.outline);
+}
+
+void waveTitle(const Frame& f, ImVec2 pos, const std::string& title, bool wave, float amplitude) {
+    ImFont* font = boldFont(f);
+    const Theme& th = theme(f);
+    const Color accent = accentOf(f);
+    const Color white = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float width = measure(font, title.c_str()).x;
+    const float clock = float(std::fmod(3.5 * f.lib->time, 6.283185307179586));
+    float x = pos.x;
+    for (std::size_t i = 0; i < title.size(); ++i) {
+        const char* glyph = title.c_str() + i;
+        const float advance = measure(font, glyph, glyph + 1).x;
+        float drop = 0.0f;
+        Color c = th.text;
+        if (wave) {
+            const float swing = std::sin(clock - 0.6f * float(i) + 0.794f);
+            drop = std::floor(amplitude * swing * f.scale + 0.5f);
+            c = mix(mix(accent, white, 0.5f + 0.5f * swing), white, 0.93f * highlight(f, x - pos.x + advance * 0.5f, width));
+        }
+        text(f, font, {x, pos.y + drop}, c, glyph, glyph + 1);
+        x += advance;
+    }
+}
+
+void drawSwatch(const Frame& f, ImVec2 a, ImVec2 b, const Color& value) {
+    const float t = snap(f, 1.0f);
+    const Color solid = {value.r, value.g, value.b, 1.0f};
+    if (value.a < 0.999f) {
+        const float cell = snap(f, 5.0f);
+        for (float y = a.y; y < b.y; y += cell)
+            for (float x = a.x; x < b.x; x += cell) {
+                const bool odd = (int((x - a.x) / cell) + int((y - a.y) / cell)) % 2 == 1;
+                fill(f, {x, y}, {std::min(x + cell, b.x), std::min(y + cell, b.y)}, odd ? grey(90.0f) : grey(140.0f));
+            }
+    }
+    f.dl->AddRectFilledMultiColor(a, b, pack(shade(solid, 1.08f), f.alpha * value.a), pack(shade(solid, 1.08f), f.alpha * value.a), pack(shade(solid, 0.82f), f.alpha * value.a), pack(shade(solid, 0.82f), f.alpha * value.a));
+    outline(f, a, b, {0.0f, 0.0f, 0.0f, 0.28f});
+    fill(f, {a.x, b.y}, {b.x, b.y + t}, {0.0f, 0.0f, 0.0f, 0.35f});
+}
+
+void drawButton(const Frame& f, ImVec2 a, ImVec2 b, float hover, bool disabled) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    if (disabled) {
+        fill(f, {a.x + t, a.y + t}, {b.x - t, a.y + 2 * t}, grey(33.0f));
+        fillV(f, {a.x + t, a.y + 2 * t}, {b.x - t, b.y - 2 * t}, shade(th.control, 0.84f), shade(th.control, 0.72f));
+        fill(f, {a.x + t, b.y - 2 * t}, {b.x - t, b.y - t}, grey(12.0f));
+        return;
+    }
+    const Color base = mix(th.control, shade(th.control, 1.3f), hover);
+    const float split = a.y + 2 * t + std::floor((b.y - a.y - 3 * t) * 0.6f);
+    fill(f, a, b, th.outline);
+    fill(f, {a.x + t, a.y + t}, {b.x - t, a.y + 2 * t}, mix(shade(base, 1.64f), grey(54.0f), 0.5f));
+    fillV(f, {a.x + t, a.y + 2 * t}, {b.x - t, split}, shade(base, 1.03f), shade(base, 0.91f));
+    fillV(f, {a.x + t, split}, {b.x - t, b.y - t}, shade(base, 0.86f), shade(base, 0.70f));
+}
+
+void drawAccentButton(const Frame& f, ImVec2 a, ImVec2 b, const Color& accent, float hover) {
+    const float t = snap(f, 1.0f);
+    fill(f, {a.x - 3 * t, a.y - 2 * t}, {b.x + 3 * t, b.y + 2 * t}, {accent.r * 0.156f, accent.g * 0.136f, accent.b * 0.13f, 1.0f});
+    fill(f, {a.x - t, a.y}, {b.x + t, b.y}, {accent.r * 0.27f, accent.g * 0.11f, 0.0f, 1.0f});
+    const float rows = (b.y - a.y) / 16.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float* k = accentButtonRows[i];
+        const Color row = {std::min(accent.r * k[0], 1.0f), std::min(accent.g * k[1], 1.0f), std::min(accent.b * k[2], 1.0f), 1.0f};
+        fill(f, {a.x, std::floor(a.y + rows * float(i))}, {b.x, std::floor(a.y + rows * float(i + 1))}, mix(row, {1.0f, 1.0f, 1.0f, 1.0f}, 0.1f * hover));
+    }
+    fill(f, a, {a.x + t, b.y}, {0.0f, 0.0f, 0.0f, 0.22f});
+    fill(f, {b.x - t, a.y}, b, {0.0f, 0.0f, 0.0f, 0.4f});
+}
+
+void drawField(const Frame& f, ImVec2 a, ImVec2 b, float hover, bool disabled) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    Frame g = f;
+    if (disabled)
+        g.alpha = f.alpha * 0.42f;
+    const Color base = mix(th.field, shade(th.field, 1.04f), hover);
+    const float lift = 1.0f + 0.27f * hover;
+    fill(g, a, b, th.outline);
+    fill(g, {a.x + t, a.y + t}, {b.x - t, b.y - t}, shade(th.field, 1.34f * lift));
+    fill(g, {a.x + t, a.y + t}, {b.x - t, a.y + 2 * t}, shade(th.field, 1.44f * lift));
+    fillV(g, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, base, shade(base, 0.78f));
+}
+
+void drawWell(const Frame& f, ImVec2 a, ImVec2 b) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    fill(f, a, b, th.outline);
+    fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.well);
+}
+
+void drawListFrame(const Frame& f, ImVec2 a, ImVec2 b) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    fill(f, a, b, shade(th.field, 1.34f));
+    fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.well);
+}
+
+const char* keyName(ImGuiKey key) {
+    switch (key) {
+    case ImGuiKey_None: return "NONE";
+    case ImGuiKey_Insert: return "INS";
+    case ImGuiKey_Delete: return "DEL";
+    case ImGuiKey_CapsLock: return "CAPS";
+    case ImGuiKey_Space: return "SPACE";
+    case ImGuiKey_PageUp: return "PGUP";
+    case ImGuiKey_PageDown: return "PGDN";
+    case ImGuiKey_Home: return "HOME";
+    case ImGuiKey_End: return "END";
+    case ImGuiKey_Enter: return "ENTER";
+    case ImGuiKey_Tab: return "TAB";
+    case ImGuiKey_Backspace: return "BKSP";
+    case ImGuiKey_LeftShift: return "SHIFT";
+    case ImGuiKey_RightShift: return "RSHIFT";
+    case ImGuiKey_LeftCtrl: return "CTRL";
+    case ImGuiKey_RightCtrl: return "RCTRL";
+    case ImGuiKey_LeftAlt: return "ALT";
+    case ImGuiKey_RightAlt: return "RALT";
+    case ImGuiKey_MouseLeft: return "M1";
+    case ImGuiKey_MouseRight: return "M2";
+    case ImGuiKey_MouseMiddle: return "M3";
+    case ImGuiKey_MouseX1: return "M4";
+    case ImGuiKey_MouseX2: return "M5";
+    default: break;
+    }
+    return ImGui::GetKeyName(key);
+}
+
+std::string keyLabel(ImGuiKey key) {
+    std::string name = keyName(key);
+    for (char& c : name)
+        c = char(std::toupper(static_cast<unsigned char>(c)));
+    return "[" + name + "]";
+}
+
+ImGuiKey pressedKey() {
+    for (int key = ImGuiKey_NamedKey_BEGIN; key < ImGuiKey_NamedKey_END; ++key) {
+        const ImGuiKey k = static_cast<ImGuiKey>(key);
+        if (k == ImGuiKey_MouseLeft || k == ImGuiKey_MouseRight || k == ImGuiKey_MouseWheelX || k == ImGuiKey_MouseWheelY)
+            continue;
+        if (k >= ImGuiKey_ReservedForModCtrl && k <= ImGuiKey_ReservedForModSuper)
+            continue;
+        if (ImGui::IsKeyPressed(k, false))
+            return k;
+    }
+    return ImGuiKey_None;
+}
+
+float drawGroup(Frame& f, GroupData& group, ImVec2 pos, float width) {
+    float y = pos.y;
+    for (const std::shared_ptr<Node>& node : group.nodes) {
+        if (!node->flags->visible)
+            continue;
+        Frame inner = f;
+        inner.enabled = f.enabled && node->flags->enabled;
+        ImGui::PushID(node.get());
+        y += node->draw(inner, {pos.x, y}, width);
+        ImGui::PopID();
+    }
+    return y - pos.y;
+}
+
+struct PopupScope {
+    bool open = false;
+    Frame frame;
+};
+
+PopupScope beginPopup(const Frame& f, const char* id, ImVec2 pos, ImVec2 size) {
+    PopupScope scope;
+    ImGui::SetNextWindowPos(pos);
+    ImGui::SetNextWindowSize(size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, {1.0f, 1.0f});
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    scope.open = ImGui::BeginPopup(id, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(4);
+    if (scope.open) {
+        scope.frame = f;
+        scope.frame.dl = ImGui::GetWindowDrawList();
+        scope.frame.enabled = true;
+        const Theme& th = theme(f);
+        const float t = snap(f, 1.0f);
+        const ImVec2 b(pos.x + size.x, pos.y + size.y);
+        fill(scope.frame, pos, b, th.outline);
+        fill(scope.frame, {pos.x + t, pos.y + t}, {b.x - t, b.y - t}, th.frameLine);
+        fillV(scope.frame, {pos.x + 2 * t, pos.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelTop, th.panelBottom);
+    }
+    return scope;
+}
+
+struct LabelNode : Node {
+    std::string value;
+    bool dim = true;
+    bool bold = false;
+    bool compact = false;
+    bool valueDim = false;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        ImFont* font = bold ? boldFont(f) : regularFont(f);
+        const Theme& th = theme(f);
+        const float t = snap(f, 1.0f);
+        const Color c = !f.enabled ? th.textDisabled : dim ? th.textDim : th.text;
+        const float valueWidth = value.empty() ? 0.0f : measure(regularFont(f), value.c_str()).x + snap(f, 2.0f);
+        const std::vector<std::string> lines = value.empty() ? wrap(font, flags->label, width) : std::vector<std::string>{fit(font, flags->label, width - valueWidth)};
+        float y = pos.y + (bold ? 0.0f : t);
+        for (const std::string& line : lines) {
+            text(f, font, {pos.x - (bold ? t : 0.0f), y}, c, line);
+            y += snap(f, lineHeight);
+        }
+        if (!value.empty())
+            textRight(f, regularFont(f), pos.x + width, pos.y + t, !f.enabled || valueDim ? th.textDisabled : th.text, value);
+        return snap(f, bold ? 14.0f : compact ? lineHeight : rowHeight) + snap(f, lineHeight) * float(lines.size() - 1);
+    }
+};
+
+struct SeparatorNode : Node {
+    bool accent = false;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const float t = snap(f, 1.0f);
+        if (accent) {
+            accentLine(f, {pos.x - t, pos.y}, width + 2 * t);
+            return snap(f, 3.0f);
+        }
+        fill(f, {pos.x - t, pos.y + snap(f, 5.0f)}, {pos.x + width + t, pos.y + snap(f, 6.0f)}, theme(f).frameLine);
+        return snap(f, 7.0f);
+    }
+};
+
+struct SpacingNode : Node {
+    float height = 0.0f;
+
+    float draw(Frame& f, ImVec2, float) override {
+        return snap(f, height);
+    }
+};
+
+struct HeadingNode : Node {
+    Icon icon = Icon::Person;
+    std::string subtitle;
+
+    float draw(Frame& f, ImVec2 pos, float) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        drawIcon(f, icon, {pos.x - t, pos.y + snap(f, 6.0f)}, mix(accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.55f), accent);
+        const float left = icon == Icon::None ? pos.x - t : pos.x + snap(f, 22.0f);
+        plainText(f, boldFont(f), {left, pos.y}, th.text, flags->label.c_str());
+        plainText(f, regularFont(f), {left + t, pos.y + snap(f, 13.0f)}, th.textDim, subtitle.c_str());
+        return snap(f, 28.0f);
+    }
+};
+
+struct ImageNode : Node {
+    ImageConfig config;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const ImVec2 size(snap(f, config.size.x), snap(f, config.size.y));
+        const ImVec2 b(pos.x + size.x, pos.y + size.y);
+        drawWell(f, pos, b);
+        if (config.texture != ImTextureID{})
+            f.dl->AddImage(config.texture, {pos.x + f.scale, pos.y + f.scale}, {b.x - f.scale, b.y - f.scale}, {0.0f, 0.0f}, {1.0f, 1.0f}, pack({1.0f, 1.0f, 1.0f, 1.0f}, f.alpha));
+        const float left = b.x + snap(f, 8.0f);
+        float y = pos.y;
+        if (!config.title.empty()) {
+            text(f, boldFont(f), {left, y}, th.text, config.title);
+            y += snap(f, 13.0f);
+        }
+        for (const auto& row : config.rows) {
+            text(f, regularFont(f), {left, y}, th.textDim, row.first);
+            textRight(f, regularFont(f), pos.x + width, y, th.text, row.second);
+            y += snap(f, 13.0f);
+        }
+        return std::max(size.y, y - pos.y) + snap(f, 4.0f);
+    }
+};
+
+struct CanvasNode : Node {
+    CanvasConfig config;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const ImVec2 b(pos.x + width, pos.y + snap(f, config.height));
+        drawWell(f, pos, b);
+        if (config.draw) {
+            f.dl->PushClipRect({pos.x + f.scale, pos.y + f.scale}, {b.x - f.scale, b.y - f.scale}, true);
+            config.draw(f.dl, {pos.x + f.scale, pos.y + f.scale}, {b.x - f.scale, b.y - f.scale});
+            f.dl->PopClipRect();
+        }
+        return snap(f, config.height) + snap(f, 4.0f);
+    }
+};
+
+struct ButtonNode : Node {
+    std::vector<ButtonConfig> buttons;
+    std::vector<std::shared_ptr<Flags>> states;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const float gap = snap(f, 4.0f);
+        const float total = width + 2 * t;
+        const int count = int(buttons.size());
+        const float each = std::floor((total - gap * float(count - 1)) / float(count));
+        float x = pos.x - t;
+        for (int i = 0; i < count; ++i) {
+            const float w = i == count - 1 ? pos.x + width + t - x : each;
+            const ImVec2 a(x, pos.y + snap(f, 2.0f));
+            const ImVec2 b(x + w, a.y + snap(f, 16.0f));
+            Frame inner = f;
+            inner.enabled = f.enabled && states[i]->enabled && states[i]->visible;
+            ImGui::PushID(i);
+            const Hit h = hit(inner, "button", a, b);
+            const float hover = animate(f, ImGui::GetID("hover"), h.held ? -0.4f : h.hovered ? 1.0f : 0.0f, 0.08f);
+            ImGui::PopID();
+            if (states[i]->visible) {
+                if (buttons[i].style == ButtonStyle::Accent && inner.enabled) {
+                    drawAccentButton(f, {a.x + t, a.y}, b, accent, std::max(hover, 0.0f));
+                    const ImVec2 size = measure(regularFont(f), states[i]->label.c_str());
+                    plainText(f, regularFont(f), {std::floor((a.x + b.x - size.x) * 0.5f), a.y + t}, mix(th.text, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f), states[i]->label.c_str());
+                } else {
+                    drawButton(f, a, b, std::max(hover, 0.0f), !inner.enabled);
+                    textCentred(f, regularFont(f), a.x, b.x, a.y + t, inner.enabled ? th.buttonText : th.textDisabled, states[i]->label);
+                }
+            }
+            if (h.clicked && buttons[i].onClick)
+                buttons[i].onClick();
+            x += w + gap;
+        }
+        return snap(f, 19.0f);
+    }
+};
+
+struct ProgressNode : Node {
+    std::shared_ptr<State<float>> state;
+    bool showPercent = true;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const float fraction = approach(f, ImGui::GetID("fill"), std::clamp(state->value, 0.0f, 1.0f), 9.0f);
+        text(f, regularFont(f), {pos.x, pos.y + t}, th.textDim, state->label);
+        if (showPercent) {
+            char buffer[16];
+            std::snprintf(buffer, sizeof buffer, "%d%%", int(state->value * 100.0f + 0.5f));
+            textRight(f, regularFont(f), pos.x + width, pos.y + t, th.textDim, buffer);
+        }
+        const ImVec2 a(pos.x - t, pos.y + snap(f, 15.0f));
+        const ImVec2 b(pos.x + width + t, a.y + snap(f, 8.0f));
+        fill(f, a, b, th.outline);
+        fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, shade(th.field, 1.56f));
+        fill(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, grey(10.0f));
+        const float end = a.x + 2 * t + std::floor((b.x - a.x - 4 * t) * fraction + 0.001f);
+        if (end > a.x + 2 * t)
+            fillH(f, {a.x + 2 * t, a.y + 2 * t}, {end, b.y - 2 * t}, {accent.r * 0.737f, accent.g * 0.691f, accent.b * 0.607f, 1.0f}, {std::min(accent.r * 1.098f, 1.0f), accent.g * 1.073f, accent.b * 0.77f, 1.0f});
+        return snap(f, 23.0f);
+    }
+};
+
+template <class T>
+struct SliderNode : Node {
+    std::shared_ptr<State<T>> state;
+    T low{};
+    T high{};
+    T step{};
+    std::string format;
+    SliderStyle style = SliderStyle::Line;
+    bool buttons = false;
+    bool showRange = false;
+    bool valueBelow = false;
+    bool fillFromZero = false;
+
+    std::string print(T value) const {
+        char buffer[64];
+        std::snprintf(buffer, sizeof buffer, format.c_str(), value);
+        return buffer;
+    }
+
+    T quantize(double value) const {
+        const double unit = step > T{} ? double(step) : (std::is_integral_v<T> ? 1.0 : 0.0);
+        if (unit > 0.0)
+            value = double(low) + std::round((value - double(low)) / unit) * unit;
+        value = std::clamp(value, double(low), double(high));
+        return static_cast<T>(std::is_integral_v<T> ? std::llround(value) : value);
+    }
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const bool bar = style == SliderStyle::Bar;
+        Frame g = f;
+        if (!f.enabled)
+            g.alpha *= 0.42f;
+        text(g, regularFont(f), {pos.x, pos.y + t}, th.textDim, state->label);
+        if (!bar && !valueBelow)
+            textRight(g, regularFont(f), pos.x + width, pos.y + t, th.text, print(state->value));
+
+        const float inset = buttons ? snap(f, 17.0f) : 0.0f;
+        const float trackTop = pos.y + snap(f, bar ? 15.0f : buttons ? 19.0f : 17.0f);
+        const float trackHeight = snap(f, !bar ? 2.0f : buttons ? 12.0f : 10.0f);
+        const ImVec2 a(pos.x + inset, trackTop);
+        const ImVec2 b(pos.x + width - inset, trackTop + trackHeight);
+        const double range = double(high) - double(low);
+
+        const Hit h = hit(f, "track", {a.x, pos.y + snap(f, 13.0f)}, {b.x, b.y + snap(f, 4.0f)});
+        if (h.held && range > 0.0) {
+            const float ratio = std::clamp((ImGui::GetIO().MousePos.x - a.x) / std::max(b.x - a.x, 1.0f), 0.0f, 1.0f);
+            state->assign(quantize(double(low) + double(ratio) * range));
+        }
+        if (buttons) {
+            const Hit minus = hit(f, "minus", {pos.x, trackTop - snap(f, 4.0f)}, {pos.x + inset - 2 * t, b.y + snap(f, 4.0f)});
+            const Hit plus = hit(f, "plus", {b.x + 2 * t, trackTop - snap(f, 4.0f)}, {pos.x + width, b.y + snap(f, 4.0f)});
+            const double unit = step > T{} ? double(step) : (std::is_integral_v<T> ? 1.0 : range / 100.0);
+            if (minus.clicked)
+                state->assign(quantize(double(state->value) - unit));
+            if (plus.clicked)
+                state->assign(quantize(double(state->value) + unit));
+            const float cy = pos.y + snap(f, 21.0f);
+            const Color mc = state->value <= low ? th.textDisabled : minus.hovered ? th.text : th.textDim;
+            const Color pc = state->value >= high ? th.textDisabled : plus.hovered ? th.text : th.textDim;
+            const float px = pos.x + width - snap(f, 9.0f);
+            fill(g, {pos.x + snap(f, 2.0f), cy - t}, {pos.x + snap(f, 11.0f), cy + 2 * t}, th.outline);
+            fill(g, {px - t, cy - t}, {px + snap(f, 8.0f), cy + 2 * t}, th.outline);
+            fill(g, {px + snap(f, 2.0f), cy - snap(f, 4.0f)}, {px + snap(f, 5.0f), cy + snap(f, 5.0f)}, th.outline);
+            fill(g, {pos.x + snap(f, 3.0f), cy}, {pos.x + snap(f, 10.0f), cy + t}, mc);
+            fill(g, {px, cy}, {px + snap(f, 7.0f), cy + t}, pc);
+            fill(g, {px + snap(f, 3.0f), cy - snap(f, 3.0f)}, {px + snap(f, 4.0f), cy + snap(f, 4.0f)}, pc);
+        }
+
+        const float target = range > 0.0 ? float((double(state->value) - double(low)) / range) : 0.0f;
+        const float shown = approach(f, ImGui::GetID("fill"), target, 28.0f);
+        const float span = b.x - a.x;
+        float from = a.x;
+        float to = a.x + std::floor(span * shown + 0.001f);
+        if (fillFromZero && low < T{} && high > T{}) {
+            const float zero = a.x + std::floor(span * float(-double(low) / range) + 0.001f);
+            from = std::min(zero, to);
+            to = std::max(zero, to);
+        }
+        fill(g, {a.x - t, a.y - t}, {b.x + t, b.y + t}, shade(th.field, 1.5f));
+        fill(g, a, b, th.well);
+        if (to > from) {
+            if (!bar) {
+                const Color rim = {accent.r * 0.34f, accent.g * 0.27f, accent.b * 0.1f, 1.0f};
+                fill(g, {from, a.y - t}, {to, a.y}, rim);
+                fill(g, {from, b.y}, {to, b.y + t}, rim);
+            }
+            fillH(g, {from, a.y}, {to, b.y}, {accent.r * 0.665f, accent.g * 0.645f, accent.b * 0.475f, 1.0f}, {std::min(accent.r * 1.134f, 1.0f), accent.g * 1.073f, accent.b * 0.754f, 1.0f});
+            if (bar && to < b.x)
+                fill(g, {to, a.y}, {to + t, b.y}, {accent.r * 0.34f, 0.0f, 0.0f, 1.0f});
+        }
+        float height = bar ? 30.0f : 25.0f;
+        if (bar) {
+            const std::string value = print(state->value);
+            const ImVec2 size = measure(regularFont(f), value.c_str());
+            plainText(g, regularFont(f), {std::floor((a.x + b.x - size.x) * 0.5f), a.y - (buttons ? t : 2 * t)}, th.text, value.c_str());
+            if (buttons)
+                height = 32.0f;
+        } else if (buttons) {
+            height = 32.0f;
+        }
+        if (showRange) {
+            const float rangeY = pos.y + snap(f, buttons ? 24.0f : 22.0f);
+            text(g, regularFont(f), {pos.x + inset + (buttons ? t : 0.0f), rangeY}, th.textDisabled, print(low));
+            textRight(g, regularFont(f), pos.x + width - inset, rangeY, th.textDisabled, print(high));
+            height = buttons ? 38.0f : 36.0f;
+        }
+        if (valueBelow && !bar) {
+            const std::string value = print(state->value);
+            const float half = std::ceil(measure(regularFont(f), value.c_str()).x * 0.5f);
+            const float centre = std::clamp(a.x + std::floor(span * shown + 0.001f), a.x + half - t, b.x - half + t);
+            textCentred(g, regularFont(f), centre - half, centre + half, pos.y + snap(f, buttons ? 24.0f : 22.0f), th.text, value);
+            height = buttons ? 38.0f : 36.0f;
+        }
+        return snap(f, height);
+    }
+};
+
+struct DropdownNode : Node {
+    std::shared_ptr<State<int>> single;
+    std::shared_ptr<State<std::vector<int>>> multi;
+    std::vector<std::string> items;
+
+    bool chosen(int index) const {
+        if (single)
+            return single->value == index;
+        return std::find(multi->value.begin(), multi->value.end(), index) != multi->value.end();
+    }
+
+    std::string summary() const {
+        if (single)
+            return single->value >= 0 && single->value < int(items.size()) ? items[single->value] : std::string("none");
+        std::string out;
+        for (int index : multi->value)
+            if (index >= 0 && index < int(items.size()))
+                out += (out.empty() ? "" : ", ") + items[index];
+        return out.empty() ? std::string("nothing") : out;
+    }
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const ImVec2 a(pos.x - t, pos.y + snap(f, 2.0f));
+        const ImVec2 b(pos.x + width + t, a.y + snap(f, 16.0f));
+        const Hit h = hit(f, "box", a, b);
+        const bool open = ImGui::IsPopupOpen("list");
+        drawField(f, a, b, 0.0f, !f.enabled);
+        if (open)
+            outline(f, a, b, shade(accent, 0.8f));
+        const float labelWidth = measure(regularFont(f), flags->label.c_str()).x;
+        text(f, regularFont(f), {a.x + snap(f, 8.0f), a.y + t}, f.enabled ? th.textDim : th.textDisabled, flags->label);
+        const float valueRight = b.x - snap(f, 21.0f);
+        const float room = valueRight - (a.x + snap(f, 15.0f) + labelWidth);
+        textRight(f, regularFont(f), valueRight, a.y + t, f.enabled ? th.text : th.textDisabled, fit(regularFont(f), summary(), room));
+        drawIcon(f, open ? Icon::CaretUp : Icon::Caret, {b.x - snap(f, 12.0f), a.y + snap(f, 7.0f)}, f.enabled ? shade(th.textDim, 0.82f) : th.textDisabled);
+        if (h.clicked)
+            ImGui::OpenPopup("list");
+        const float rows = float(std::max<std::size_t>(items.size(), 1));
+        const ImVec2 size(width, rows * snap(f, listRowHeight) + snap(f, 6.0f));
+        PopupScope popup = beginPopup(f, "list", {a.x, b.y - t}, {b.x - a.x, size.y});
+        if (popup.open) {
+            Frame& p = popup.frame;
+            float y = b.y + snap(f, 2.0f);
+            for (int i = 0; i < int(items.size()); ++i) {
+                ImGui::PushID(i);
+                const ImVec2 ra(a.x + 2 * t, y);
+                const ImVec2 rb(b.x - 2 * t, y + snap(f, listRowHeight));
+                const Hit row = hit(p, "row", ra, rb);
+                if (row.hovered)
+                    fill(p, ra, rb, {1.0f, 1.0f, 1.0f, 0.045f});
+                text(p, regularFont(f), {ra.x + snap(f, 6.0f), y}, chosen(i) ? mix(accent, th.text, 0.15f) : row.hovered ? th.text : th.textDim, items[i]);
+                if (row.clicked) {
+                    if (single) {
+                        single->assign(i);
+                        ImGui::CloseCurrentPopup();
+                    } else {
+                        std::vector<int> next = multi->value;
+                        const auto found = std::find(next.begin(), next.end(), i);
+                        if (found == next.end())
+                            next.push_back(i);
+                        else
+                            next.erase(found);
+                        std::sort(next.begin(), next.end());
+                        multi->assign(next);
+                    }
+                }
+                ImGui::PopID();
+                y += snap(f, listRowHeight);
+            }
+            ImGui::EndPopup();
+        }
+        return snap(f, 21.0f);
+    }
+};
+
+void colorPopup(const Frame& f, const char* id, ImVec2 anchor, State<Color>& state) {
+    const float t = snap(f, 1.0f);
+    const ImVec2 size(snap(f, 176.0f), snap(f, 152.0f));
+    PopupScope popup = beginPopup(f, id, anchor, size);
+    if (!popup.open)
+        return;
+    Frame& p = popup.frame;
+    const Theme& th = theme(f);
+    Color value = state.value;
+    float hue = 0.0f;
+    float sat = 0.0f;
+    float val = 0.0f;
+    ImGui::ColorConvertRGBtoHSV(value.r, value.g, value.b, hue, sat, val);
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    const ImGuiID hueKey = ImGui::GetID("hue");
+    if (sat < 0.001f || val < 0.001f)
+        hue = storage->GetFloat(hueKey, hue);
+    const float pad = snap(f, 7.0f);
+    const ImVec2 origin(anchor.x + pad, anchor.y + pad);
+    char buffer[64];
+    std::snprintf(buffer, sizeof buffer, "#%02X%02X%02X", int(value.r * 255.0f + 0.5f), int(value.g * 255.0f + 0.5f), int(value.b * 255.0f + 0.5f));
+    drawWell(p, origin, {origin.x + snap(f, 138.0f), origin.y + snap(f, 16.0f)});
+    text(p, regularFont(f), {origin.x + snap(f, 6.0f), origin.y + t}, th.text, buffer);
+    drawSwatch(p, {origin.x + snap(f, 143.0f), origin.y}, {origin.x + snap(f, 162.0f), origin.y + snap(f, 16.0f)}, value);
+
+    const ImVec2 sa(origin.x, origin.y + snap(f, 21.0f));
+    const ImVec2 sb(sa.x + snap(f, 138.0f), sa.y + snap(f, 92.0f));
+    float r = 0.0f;
+    float g = 0.0f;
+    float bl = 0.0f;
+    ImGui::ColorConvertHSVtoRGB(hue, 1.0f, 1.0f, r, g, bl);
+    const ImU32 white = pack({1.0f, 1.0f, 1.0f, 1.0f}, p.alpha);
+    const ImU32 pure = pack({r, g, bl, 1.0f}, p.alpha);
+    p.dl->AddRectFilledMultiColor(sa, sb, white, pure, pure, white);
+    p.dl->AddRectFilledMultiColor(sa, sb, 0, 0, pack({0.0f, 0.0f, 0.0f, 1.0f}, p.alpha), pack({0.0f, 0.0f, 0.0f, 1.0f}, p.alpha));
+    outline(p, {sa.x - t, sa.y - t}, {sb.x + t, sb.y + t}, th.outline);
+    const Hit square = hit(p, "sv", sa, sb);
+    if (square.held) {
+        sat = std::clamp((ImGui::GetIO().MousePos.x - sa.x) / (sb.x - sa.x), 0.0f, 1.0f);
+        val = 1.0f - std::clamp((ImGui::GetIO().MousePos.y - sa.y) / (sb.y - sa.y), 0.0f, 1.0f);
+    }
+    const ImVec2 cursor(sa.x + sat * (sb.x - sa.x), sa.y + (1.0f - val) * (sb.y - sa.y));
+    outline(p, {cursor.x - 3 * t, cursor.y - 3 * t}, {cursor.x + 4 * t, cursor.y + 4 * t}, {0.0f, 0.0f, 0.0f, 1.0f});
+    outline(p, {cursor.x - 2 * t, cursor.y - 2 * t}, {cursor.x + 3 * t, cursor.y + 3 * t}, {1.0f, 1.0f, 1.0f, 1.0f});
+
+    const ImVec2 ha(sb.x + snap(f, 5.0f), sa.y);
+    const ImVec2 hb(ha.x + snap(f, 8.0f), sb.y);
+    for (int i = 0; i < 6; ++i) {
+        float r0, g0, b0, r1, g1, b1;
+        ImGui::ColorConvertHSVtoRGB(float(i) / 6.0f, 1.0f, 1.0f, r0, g0, b0);
+        ImGui::ColorConvertHSVtoRGB(float(i + 1) / 6.0f, 1.0f, 1.0f, r1, g1, b1);
+        const float y0 = ha.y + (hb.y - ha.y) * float(i) / 6.0f;
+        const float y1 = ha.y + (hb.y - ha.y) * float(i + 1) / 6.0f;
+        fillV(p, {ha.x, y0}, {hb.x, y1}, {r0, g0, b0, 1.0f}, {r1, g1, b1, 1.0f});
+    }
+    outline(p, {ha.x - t, ha.y - t}, {hb.x + t, hb.y + t}, th.outline);
+    const Hit hueBar = hit(p, "hue", ha, hb);
+    if (hueBar.held)
+        hue = std::clamp((ImGui::GetIO().MousePos.y - ha.y) / (hb.y - ha.y), 0.0f, 0.999f);
+    const float hy = std::floor(ha.y + hue * (hb.y - ha.y));
+    fill(p, {ha.x - 2 * t, hy}, {hb.x + 2 * t, hy + t}, {1.0f, 1.0f, 1.0f, 1.0f});
+
+    const ImVec2 aa(hb.x + snap(f, 4.0f), sa.y);
+    const ImVec2 ab(aa.x + snap(f, 8.0f), sb.y);
+    drawSwatch(p, aa, ab, {value.r, value.g, value.b, 0.0f});
+    p.dl->AddRectFilledMultiColor(aa, ab, pack({value.r, value.g, value.b, 1.0f}, p.alpha), pack({value.r, value.g, value.b, 1.0f}, p.alpha), pack({value.r, value.g, value.b, 0.0f}, p.alpha), pack({value.r, value.g, value.b, 0.0f}, p.alpha));
+    outline(p, {aa.x - t, aa.y - t}, {ab.x + t, ab.y + t}, th.outline);
+    const Hit alphaBar = hit(p, "alpha", aa, ab);
+    float alpha = value.a;
+    if (alphaBar.held)
+        alpha = 1.0f - std::clamp((ImGui::GetIO().MousePos.y - aa.y) / (ab.y - aa.y), 0.0f, 1.0f);
+    const float ay = std::floor(aa.y + (1.0f - alpha) * (ab.y - aa.y));
+    fill(p, {aa.x - 2 * t, ay}, {ab.x + 2 * t, ay + t}, {1.0f, 1.0f, 1.0f, 1.0f});
+
+    std::snprintf(buffer, sizeof buffer, "%d,%d,%d,%d", int(value.r * 255.0f + 0.5f), int(value.g * 255.0f + 0.5f), int(value.b * 255.0f + 0.5f), int(value.a * 255.0f + 0.5f));
+    const ImVec2 ta(origin.x, sb.y + snap(f, 6.0f));
+    drawWell(p, ta, {ta.x + snap(f, 162.0f), ta.y + snap(f, 16.0f)});
+    text(p, regularFont(f), {ta.x + snap(f, 6.0f), ta.y + t}, th.text, buffer);
+
+    if (square.held || hueBar.held || alphaBar.held) {
+        storage->SetFloat(hueKey, hue);
+        Color next;
+        ImGui::ColorConvertHSVtoRGB(hue, sat, val, next.r, next.g, next.b);
+        next.a = alpha;
+        state.assign(next);
+    }
+    ImGui::EndPopup();
+}
+
+float swatchButton(const Frame& f, int index, float right, float y, State<Color>& state) {
+    const ImVec2 a(right + snap(f, 1.0f) - snap(f, swatchWidth), y + snap(f, 3.0f));
+    const ImVec2 b(right + snap(f, 1.0f), a.y + snap(f, swatchHeight));
+    ImGui::PushID(index);
+    const Hit h = hit(f, "swatch", a, b);
+    Color shown = state.value;
+    if (!f.enabled)
+        shown = mix(shown, theme(f).panelBottom, 0.7f);
+    drawSwatch(f, a, b, shown);
+    if (h.hovered)
+        outline(f, a, b, {1.0f, 1.0f, 1.0f, 0.35f});
+    if (h.clicked)
+        ImGui::OpenPopup("picker");
+    colorPopup(f, "picker", {a.x - snap(f, 160.0f), b.y + snap(f, 3.0f)}, state);
+    ImGui::PopID();
+    return a.x - snap(f, 3.0f);
+}
+
+float keyButton(const Frame& f, int index, float right, float y, const std::shared_ptr<BindEntry>& entry) {
+    const Theme& th = theme(f);
+    const Color accent = accentOf(f);
+    Registry& registry = *f.lib->registry;
+    const bool listening = registry.listening.lock() == entry;
+    const std::string label = listening ? std::string("[...]") : keyLabel(entry->binding->value.key);
+    const float width = tightWidth(f, regularFont(f), label);
+    const ImVec2 a(right + snap(f, 1.0f) - width, y);
+    const ImVec2 b(right + snap(f, 1.0f), y + snap(f, rowHeight));
+    ImGui::PushID(index);
+    const Hit h = hit(f, "key", {a.x - snap(f, 2.0f), a.y}, b);
+    tightText(f, regularFont(f), {a.x, y + snap(f, 1.0f)}, !f.enabled ? th.textDisabled : listening || h.hovered ? mix(accent, th.text, 0.2f) : th.textDim, label);
+    if (h.clicked)
+        registry.listening = listening ? std::weak_ptr<BindEntry>() : std::weak_ptr<BindEntry>(entry);
+    if (h.rightClicked)
+        ImGui::OpenPopup("mode");
+    const char* modes[] = {"hold", "toggle", "always on"};
+    const ImVec2 size(snap(f, 78.0f), snap(f, listRowHeight) * 3.0f + snap(f, 6.0f));
+    PopupScope popup = beginPopup(f, "mode", {b.x - size.x, b.y}, size);
+    if (popup.open) {
+        float ry = b.y + snap(f, 3.0f);
+        for (int i = 0; i < 3; ++i) {
+            ImGui::PushID(i);
+            const ImVec2 ra(b.x - size.x + snap(f, 2.0f), ry);
+            const ImVec2 rb(b.x - snap(f, 2.0f), ry + snap(f, listRowHeight));
+            const Hit row = hit(popup.frame, "row", ra, rb);
+            if (row.hovered)
+                fill(popup.frame, ra, rb, {1.0f, 1.0f, 1.0f, 0.045f});
+            const bool current = int(entry->binding->value.mode) == i;
+            text(popup.frame, regularFont(f), {ra.x + snap(f, 6.0f), ry}, current ? mix(accent, th.text, 0.15f) : row.hovered ? th.text : th.textDim, modes[i]);
+            if (row.clicked) {
+                Binding next = entry->binding->value;
+                next.mode = static_cast<BindMode>(i);
+                entry->binding->assign(next);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+            ry += snap(f, listRowHeight);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return a.x - snap(f, 9.0f);
+}
+
+struct StepperPart {
+    std::shared_ptr<State<int>> state;
+    int low = 0;
+    int high = 10;
+    int step = 1;
+};
+
+float stepperButtons(const Frame& f, float right, float y, const StepperPart& part) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    const float cy = y + snap(f, 7.0f);
+    const ImVec2 plusA(right - snap(f, 9.0f), y);
+    const ImVec2 minusA(right - snap(f, 50.0f), y);
+    const Hit plus = hit(f, "plus", plusA, {right, y + snap(f, rowHeight)});
+    const Hit minus = hit(f, "minus", minusA, {minusA.x + snap(f, 12.0f), y + snap(f, rowHeight)});
+    if (plus.clicked)
+        part.state->assign(std::min(part.state->value + part.step, part.high));
+    if (minus.clicked)
+        part.state->assign(std::max(part.state->value - part.step, part.low));
+    const Color pc = !f.enabled ? th.textDisabled : plus.hovered ? th.text : th.textDim;
+    const Color mc = !f.enabled ? th.textDisabled : minus.hovered ? th.text : th.textDim;
+    fill(f, {right - snap(f, 6.0f), cy}, {right - t, cy + t}, pc);
+    fill(f, {right - snap(f, 4.0f), cy - snap(f, 2.0f)}, {right - snap(f, 3.0f), cy + snap(f, 3.0f)}, pc);
+    fill(f, {minusA.x + snap(f, 3.0f), cy}, {minusA.x + snap(f, 8.0f), cy + t}, mc);
+    char buffer[16];
+    std::snprintf(buffer, sizeof buffer, "%d", part.state->value);
+    textCentred(f, regularFont(f), right - snap(f, 48.0f), right, y + t, f.enabled ? th.textDim : th.textDisabled, buffer);
+    return minusA.x - snap(f, 4.0f);
+}
+
+struct ToggleNode : Node {
+    std::shared_ptr<State<bool>> state;
+    std::shared_ptr<GroupData> children;
+    std::shared_ptr<GroupData> options;
+    std::unique_ptr<Group> childrenGroup;
+    std::unique_ptr<Group> optionsGroup;
+    std::vector<std::shared_ptr<BindEntry>> keys;
+    std::vector<std::shared_ptr<State<Color>>> colors;
+    std::vector<StepperPart> steppers;
+    std::shared_ptr<Registry> registry;
+    std::string tooltip;
+    bool checkable = true;
+    bool collapsed = false;
+    float optionsHeight = 0.0f;
+
+    bool expanded() const {
+        return children && !children->nodes.empty() && (checkable ? state->value && !collapsed : state->value);
+    }
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const float row = snap(f, rowHeight);
+        float right = pos.x + width;
+        const bool hasChildren = children && !children->nodes.empty();
+
+        if (hasChildren) {
+            const ImVec2 size = iconSize(f, expanded() ? Icon::ChevronDown : Icon::ChevronRight);
+            const ImVec2 a(right - snap(f, 15.0f), pos.y);
+            const Hit h = checkable ? hit(f, "chevron", a, {right, pos.y + row}) : Hit{};
+            if (h.clicked && state->value)
+                collapsed = !collapsed;
+            drawIcon(f, expanded() ? Icon::ChevronDown : Icon::ChevronRight, {std::floor(right - snap(f, 8.0f) - size.x * 0.5f), pos.y + snap(f, expanded() ? 6.0f : 3.0f)}, !f.enabled ? th.textDisabled : h.hovered ? th.text : th.textDim);
+            right -= snap(f, 18.0f);
+        }
+        for (std::size_t i = 0; i < steppers.size(); ++i) {
+            ImGui::PushID(int(100 + i));
+            right = stepperButtons(f, right, pos.y, steppers[i]);
+            ImGui::PopID();
+        }
+        for (std::size_t i = keys.size(); i-- > 0;)
+            right = keyButton(f, int(200 + i), right, pos.y, keys[i]);
+        for (std::size_t i = colors.size(); i-- > 0;)
+            right = swatchButton(f, int(300 + i), right, pos.y, *colors[i]);
+        if (options && !options->nodes.empty()) {
+            const ImVec2 size = iconSize(f, Icon::Gear);
+            const ImVec2 a(right - size.x - t, pos.y + snap(f, 2.0f));
+            const Hit h = hit(f, "gear", {a.x - 2 * t, pos.y}, {right, pos.y + row});
+            drawIcon(f, Icon::Gear, a, !f.enabled ? th.textDisabled : h.hovered || ImGui::IsPopupOpen("options") ? th.text : mix(th.textDim, th.text, 0.1f));
+            if (h.clicked)
+                ImGui::OpenPopup("options");
+            const ImVec2 popupSize(snap(f, 190.0f), optionsHeight + snap(f, 16.0f));
+            PopupScope popup = beginPopup(f, "options", {right - popupSize.x, pos.y + row + t}, popupSize);
+            if (popup.open) {
+                Frame inner = popup.frame;
+                if (optionsHeight <= 0.0f)
+                    inner.alpha = 0.0f;
+                optionsHeight = drawGroup(inner, *options, {right - popupSize.x + snap(f, 8.0f), pos.y + row + t + snap(f, 8.0f)}, popupSize.x - snap(f, 16.0f));
+                ImGui::EndPopup();
+            }
+            right = a.x - snap(f, 4.0f);
+        }
+
+        const float labelX = pos.x + (checkable ? snap(f, 18.0f) : 0.0f);
+        const float labelWidth = measure(regularFont(f), state->label.c_str()).x;
+        const float reach = checkable ? std::min(labelX + labelWidth + snap(f, 4.0f), right) : pos.x + width;
+        const Hit h = hit(f, "toggle", pos, {std::max(reach, pos.x + t), pos.y + row});
+        if (h.clicked) {
+            state->assign(!state->value);
+            if (state->value)
+                collapsed = false;
+        }
+        const float hover = animate(f, ImGui::GetID("hover"), h.hovered ? 1.0f : 0.0f, 0.08f);
+        if (checkable) {
+            const float on = animate(f, ImGui::GetID("on"), state->value ? 1.0f : 0.0f, 0.09f);
+            const ImVec2 a(pos.x, pos.y + snap(f, 3.0f));
+            const ImVec2 b(a.x + snap(f, checkSize), a.y + snap(f, checkSize));
+            fill(f, {a.x - t, a.y - t}, {b.x + t, b.y + t}, th.outline);
+            fill(f, a, b, mix(th.frameLine, shade(th.frameLine, 1.5f), hover));
+            fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.well);
+            if (on > 0.0f) {
+                Frame lit = f;
+                lit.alpha = f.alpha * on * (f.enabled ? 1.0f : 0.4f);
+                const Color top = mix(accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.06f + 0.1f * hover);
+                fill(lit, {a.x - t, a.y - t}, {b.x + t, b.y + t}, {accent.r * 0.18f, 0.0f, 0.0f, 1.0f});
+                fill(lit, a, b, mix(shade(accent, 0.7f), grey(140.0f), 0.15f));
+                fillV(lit, {a.x + t, a.y + t}, {b.x - t, b.y - t}, top, {accent.r * 0.72f, accent.g * 0.7f, accent.b * 0.64f, 1.0f});
+            }
+        }
+        const Color labelColor = !f.enabled ? th.textDisabled : f.depth > 0 ? th.textDim : th.text;
+        text(f, regularFont(f), {labelX, pos.y + t}, labelColor, state->label);
+        if (!tooltip.empty()) {
+            const ImVec2 a(labelX + labelWidth + snap(f, 8.0f), pos.y + snap(f, 3.0f));
+            drawIcon(f, Icon::Info, a, th.textDisabled);
+            if (h.hovered || ImGui::IsMouseHoveringRect({a.x - 3 * t, pos.y}, {a.x + snap(f, 8.0f), pos.y + row}))
+                f.lib->tooltip = tooltip;
+        }
+
+        float height = row;
+        if (expanded()) {
+            const float indent = snap(f, 12.0f);
+            Frame inner = f;
+            inner.depth = f.depth + 1;
+            const float body = drawGroup(inner, *children, {pos.x + indent, pos.y + row}, width - indent);
+            const float lineX = pos.x + snap(f, 4.0f);
+            const float lineTop = pos.y + snap(f, 14.0f);
+            const float lineBottom = pos.y + row + body - snap(f, 7.0f);
+            fill(f, {lineX, lineTop}, {lineX + t, lineBottom}, th.frameLine);
+            fill(f, {lineX - t, lineBottom - t}, {lineX + 2 * t, lineBottom + 2 * t}, shade(th.frameLine, 1.5f));
+            height += body;
+        }
+        return height;
+    }
+};
+
+struct ColorNode : Node {
+    std::shared_ptr<State<Color>> state;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, f.enabled ? th.text : th.textDisabled, state->label);
+        swatchButton(f, 0, pos.x + width, pos.y, *state);
+        return snap(f, rowHeight);
+    }
+};
+
+struct KeybindNode : Node {
+    std::shared_ptr<BindEntry> entry;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, f.enabled ? th.text : th.textDisabled, flags->label);
+        keyButton(f, 0, pos.x + width, pos.y, entry);
+        return snap(f, rowHeight);
+    }
+};
+
+struct StepperNode : Node {
+    StepperPart part;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        text(f, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, f.enabled ? th.text : th.textDisabled, flags->label);
+        stepperButtons(f, pos.x + width, pos.y, part);
+        return snap(f, rowHeight);
+    }
+};
+
+int resizeText(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        std::string* target = static_cast<std::string*>(data->UserData);
+        target->resize(std::size_t(data->BufTextLen));
+        data->Buf = target->data();
+    }
+    return 0;
+}
+
+bool inputBox(const Frame& f, const char* id, ImVec2 a, ImVec2 b, std::string& buffer, const std::string& placeholder, Icon icon, bool password) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    const bool over = f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b);
+    drawField(f, a, b, animate(f, ImGui::GetID(id), over ? 1.0f : 0.0f, 0.15f), false);
+    float left = a.x + snap(f, 7.0f);
+    if (icon != Icon::None) {
+        const ImVec2 size = iconSize(f, icon);
+        drawIcon(f, icon, {a.x + snap(f, 7.0f), a.y + snap(f, 3.0f)}, th.textDisabled);
+        left = a.x + snap(f, 14.0f) + size.x;
+    }
+    bool changed = false;
+    if (f.interactive) {
+        ImGui::PushFont(regularFont(f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, t});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, f.alpha);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(th.text.r, th.text.g, th.text.b, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(th.textDisabled.r, th.textDisabled.g, th.textDisabled.b, 1.0f));
+        const Color accent = accentOf(f);
+        ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImVec4(accent.r, accent.g, accent.b, 0.4f));
+        ImGui::SetCursorScreenPos({left, a.y});
+        ImGui::SetNextItemWidth(b.x - left - snap(f, 4.0f));
+        ImGuiInputTextFlags inputFlags = ImGuiInputTextFlags_CallbackResize;
+        if (password)
+            inputFlags |= ImGuiInputTextFlags_Password;
+        if (!f.enabled)
+            inputFlags |= ImGuiInputTextFlags_ReadOnly;
+        buffer.reserve(64);
+        changed = ImGui::InputTextWithHint(id, placeholder.c_str(), buffer.data(), buffer.capacity() + 1, inputFlags, resizeText, &buffer);
+        if (ImGui::IsItemActive())
+            outline(f, a, b, shade(accent, 0.75f));
+        ImGui::PopStyleColor(4);
+        ImGui::PopStyleVar(3);
+        ImGui::PopFont();
+    }
+    return changed;
+}
+
+struct TextInputNode : Node {
+    std::shared_ptr<State<std::string>> state;
+    std::string buffer;
+    std::string synced;
+    std::string placeholder;
+    Icon icon = Icon::None;
+    bool password = false;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const float room = state->label.empty() ? 0.0f : snap(f, 12.0f);
+        if (synced != state->value) {
+            buffer = state->value;
+            synced = state->value;
+        }
+        Frame g = f;
+        if (!f.enabled)
+            g.alpha *= 0.42f;
+        const ImVec2 a(pos.x - snap(f, 1.0f), pos.y + room + snap(f, 2.0f));
+        const ImVec2 b(pos.x + width + snap(f, 1.0f), a.y + snap(f, 16.0f));
+        if (inputBox(g, "##input", a, b, buffer, placeholder, icon, password)) {
+            synced = buffer;
+            state->assign(buffer);
+        }
+        if (!state->label.empty())
+            text(g, regularFont(f), {pos.x, pos.y + snap(f, 1.0f)}, th.textDim, state->label);
+        return room + snap(f, 21.0f);
+    }
+};
+
+struct ListNode : Node {
+    std::shared_ptr<State<int>> state;
+    std::vector<ListItem> items;
+    std::string filter;
+    std::string placeholder;
+    std::string summary;
+    int visibleRows = 8;
+    float rowSize = listRowHeight;
+    bool searchable = false;
+    bool framed = true;
+    float scroll = 0.0f;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        const Color accent = accentOf(f);
+        const float t = snap(f, 1.0f);
+        const float rowH = snap(f, rowSize);
+        const float textDrop = std::floor((rowH - snap(f, listRowHeight)) * 0.5f);
+        float y = pos.y + snap(f, 2.0f);
+        if (searchable) {
+            inputBox(f, "##filter", {pos.x - t, y}, {pos.x + width + t, y + snap(f, 16.0f)}, filter, placeholder, Icon::Search, false);
+            y += snap(f, 21.0f);
+        }
+        std::vector<int> shown;
+        for (int i = 0; i < int(items.size()); ++i) {
+            std::string hay = items[i].text;
+            std::string needle = filter;
+            std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            std::transform(needle.begin(), needle.end(), needle.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+            if (needle.empty() || hay.find(needle) != std::string::npos)
+                shown.push_back(i);
+        }
+        const ImVec2 a(pos.x - t, y);
+        const ImVec2 b(pos.x + width + t, y + rowH * float(visibleRows) + 2 * t);
+        if (framed)
+            drawListFrame(f, a, b);
+        const float content = rowH * float(shown.size());
+        const float view = b.y - a.y - 2 * t;
+        const float limit = std::max(content - view, 0.0f);
+        if (f.interactive && f.enabled && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a, b)) {
+            scroll -= ImGui::GetIO().MouseWheel * rowH * 2.0f;
+            ImGui::GetIO().MouseWheel = 0.0f;
+        }
+        scroll = std::clamp(scroll, 0.0f, limit);
+        const float offset = std::floor(approach(f, ImGui::GetID("scroll"), scroll, 22.0f));
+        ImGui::PushClipRect({a.x + t, a.y + t}, {b.x - t, b.y - t}, true);
+        for (int n = 0; n < int(shown.size()); ++n) {
+            const float ry = a.y + t + float(n) * rowH - offset;
+            if (ry + rowH < a.y || ry > b.y)
+                continue;
+            const int index = shown[n];
+            ImGui::PushID(index);
+            const ImVec2 ra(a.x + t, ry);
+            const ImVec2 rb(b.x - t - (limit > 0.0f ? snap(f, 5.0f) : 0.0f), ry + rowH);
+            const Hit row = hit(f, "row", ra, rb);
+            const bool selected = state->value == index;
+            if (selected) {
+                fill(f, ra, rb, grey(34.0f));
+                fill(f, ra, {ra.x + 2 * t, rb.y}, accent);
+            } else if (row.hovered) {
+                fill(f, ra, rb, {1.0f, 1.0f, 1.0f, 0.04f});
+            }
+            float textX = ra.x + snap(f, 9.0f);
+            if (items[index].image != ImTextureID{}) {
+                const float edge = snap(f, 12.0f);
+                const float top = std::floor(ry + (rowH - edge) * 0.5f);
+                f.dl->AddImage(items[index].image, {textX, top}, {textX + edge, top + edge}, {0.0f, 0.0f}, {1.0f, 1.0f}, pack({1.0f, 1.0f, 1.0f, 1.0f}, f.alpha));
+                textX += edge + snap(f, 9.0f);
+            }
+            const Color c = !f.enabled ? th.textDisabled : selected ? mix(th.text, accent, 0.45f) : th.buttonText;
+            text(f, regularFont(f), {textX, ry + textDrop}, c, items[index].text);
+            if (!items[index].tag.empty())
+                textRight(f, boldFont(f), rb.x - snap(f, 8.0f), ry + textDrop - t, selected ? th.textDim : th.textDisabled, items[index].tag);
+            if (row.clicked)
+                state->assign(index);
+            ImGui::PopID();
+        }
+        ImGui::PopClipRect();
+        if (limit > 0.0f) {
+            const float track = view - 4 * t;
+            const float thumb = std::max(std::floor(track * view / content), snap(f, 12.0f));
+            const float top = a.y + 3 * t + std::floor((track - thumb) * (offset / limit));
+            fill(f, {b.x - snap(f, 4.0f), top}, {b.x - snap(f, 2.0f), top + thumb}, grey(84.0f));
+            if (offset < limit - 1.0f && framed)
+                fillV(f, {a.x + t, b.y - snap(f, 15.0f)}, {b.x - snap(f, 6.0f), b.y - t}, {th.well.r, th.well.g, th.well.b, 0.0f}, {th.well.r, th.well.g, th.well.b, 0.75f});
+        }
+        float height = b.y - pos.y + snap(f, 3.0f);
+        if (!summary.empty()) {
+            char buffer[128];
+            std::snprintf(buffer, sizeof buffer, summary.c_str(), int(shown.size()), int(items.size()));
+            text(f, regularFont(f), {pos.x, b.y + snap(f, 4.0f)}, th.textDim, buffer);
+            height += snap(f, 15.0f);
+        }
+        return height;
+    }
+};
+
+void drawSection(Frame& f, SectionData& section, ImVec2 pos, float width) {
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    Frame local = f;
+    if (section.height < 0.0f)
+        local.alpha = 0.0f;
+    const bool card = f.window && f.window->implicitTab;
+    if (!section.framed) {
+        const float inset = snap(f, card ? 1.0f : 2.0f);
+        section.height = drawGroup(local, *section.body, {pos.x + inset, pos.y}, width - 2 * inset);
+        return;
+    }
+    const bool paned = !section.panes.empty();
+    float top = pos.y + (paned ? snap(f, paneTabHeight) : 0.0f);
+    const float height = std::max(section.height, 0.0f) + section.stretch - (top - pos.y);
+    const ImVec2 a(pos.x, top);
+    const ImVec2 b(pos.x + width, top + height);
+    outline(local, a, b, th.frameLine);
+    outline(local, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.outline);
+    fillV(local, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelTop, th.panelBottom);
+
+    GroupData* body = section.body.get();
+    const float padding = theme(f).sectionPadding;
+    float contentTop = top + snap(f, card ? 9.0f : padding + 3.0f);
+    local.bleedLeft = a.x + 2 * t;
+    local.bleedRight = b.x - 2 * t;
+    local.bleedBottom = b.y - 2 * t;
+    if (paned) {
+        section.pane->value = std::clamp(section.pane->value, 0, int(section.panes.size()) - 1);
+        float x = pos.x;
+        for (int i = 0; i < int(section.panes.size()); ++i) {
+            const bool active = section.pane->value == i;
+            const std::string& label = section.paneLabels[i];
+            const float inner = measure(regularFont(f), label.c_str()).x + snap(f, 16.0f);
+            const float left = x + (i == 0 ? 2 * t : t);
+            const float right = left + inner;
+            ImGui::PushID(i);
+            const Hit h = hit(local, "pane", {x, pos.y}, {right + 2 * t, top});
+            const float hover = animate(f, ImGui::GetID("hover"), h.hovered && !active ? 1.0f : 0.0f, 0.1f);
+            ImGui::PopID();
+            if (h.clicked)
+                section.pane->assign(i);
+            if (active) {
+                fill(local, {x, pos.y}, {right + 2 * t, pos.y + t}, th.frameLine);
+                fill(local, {x, pos.y + t}, {x + t, top}, th.frameLine);
+                fill(local, {left - t, pos.y + t}, {right + t, top + t}, th.outline);
+                fill(local, {right + t, pos.y + t}, {right + 2 * t, top}, th.frameLine);
+                fillV(local, {left, pos.y + 2 * t}, {right, top + 2 * t}, th.panelTop, th.panelTop);
+                accentLine(local, {left, pos.y + 2 * t}, inner, true);
+            } else {
+                fill(local, {left - t, pos.y + t}, {right + t, top}, th.outline);
+                fill(local, {left - t, pos.y + 2 * t}, {right + 2 * t, pos.y + 3 * t}, th.frameLine);
+                fillV(local, {left, pos.y + 4 * t}, {right, top}, mix(grey(22.0f), grey(30.0f), hover), mix(grey(15.0f), grey(22.0f), hover));
+                fill(local, {right + t, pos.y + 3 * t}, {right + 2 * t, top}, th.frameLine);
+            }
+            textCentred(local, boldFont(f), left, right, pos.y + (active ? t : 2 * t), active ? th.text : mix(th.textDisabled, th.textDim, hover), label);
+            x = right + 2 * t;
+        }
+        body = section.panes[section.pane->value].get();
+        contentTop = top + snap(f, 6.0f);
+    } else {
+        const float titleWidth = section.title.empty() ? 0.0f : measure(boldFont(f), section.title.c_str()).x;
+        const float lineStart = section.title.empty() ? a.x + 2 * t : a.x + snap(f, 12.0f) + titleWidth;
+        if (!section.title.empty()) {
+            fill(local, {a.x + snap(f, 4.0f), a.y}, {lineStart, a.y + 2 * t}, mix(th.panelTop, th.page, 0.5f));
+            fill(local, {a.x + t, a.y + t}, {a.x + snap(f, 4.0f), a.y + 2 * t}, shade(th.text, 0.95f));
+            text(local, boldFont(f), {a.x + snap(f, 9.0f), a.y - snap(f, 8.0f)}, th.text, section.title);
+        }
+        accentLine(local, {lineStart, a.y + t}, b.x - t - lineStart, true);
+    }
+    ImGui::PushID(&section);
+    const float side = snap(f, padding + 1.0f);
+    const float bodyHeight = drawGroup(local, *body, {pos.x + side, contentTop}, width - 2 * side);
+    ImGui::PopID();
+    section.height = contentTop - pos.y + bodyHeight + snap(f, card ? 3.0f : padding - 1.0f);
+}
+
+float layoutSections(Frame& f, PageData& page, ImVec2 pos, float width, int columns, const std::vector<float>& weights) {
+    const bool card = f.window && f.window->implicitTab;
+    const float gap = snap(f, theme(f).sectionGap);
+    const float between = card ? snap(f, 5.0f) : gap;
+    const float rise = snap(f, sectionTitleRoom);
+    columns = std::max(columns, 1);
+    const float usable = width - between * float(columns - 1);
+    float weightSum = 0.0f;
+    for (int i = 0; i < columns; ++i)
+        weightSum += i < int(weights.size()) ? std::max(weights[std::size_t(i)], 0.01f) : 1.0f;
+    std::vector<float> starts(std::size_t(columns), pos.x);
+    std::vector<float> widths(std::size_t(columns), 0.0f);
+    float cursor = pos.x;
+    for (int i = 0; i < columns; ++i) {
+        const float weight = i < int(weights.size()) ? std::max(weights[std::size_t(i)], 0.01f) : 1.0f;
+        starts[std::size_t(i)] = cursor;
+        widths[std::size_t(i)] = i == columns - 1 ? pos.x + width - cursor : std::floor(usable * weight / weightSum + 0.5f);
+        cursor += widths[std::size_t(i)] + between;
+    }
+    std::vector<float> heights(std::size_t(columns), 0.0f);
+    std::vector<float> natural(std::size_t(columns), 0.0f);
+    std::vector<SectionData*> last(std::size_t(columns), nullptr);
+    const auto level = [&] {
+        const float tallest = *std::max_element(natural.begin(), natural.end());
+        for (std::size_t i = 0; i < last.size(); ++i) {
+            if (last[i])
+                last[i]->stretch = card ? tallest - natural[i] : 0.0f;
+            last[i] = nullptr;
+            natural[i] = 0.0f;
+        }
+    };
+    float base = pos.y;
+    for (const std::shared_ptr<SectionData>& section : page.data) {
+        if (!section->visible)
+            continue;
+        const float used = std::max(section->height, 0.0f);
+        const float extra = card ? snap(f, 3.0f) : 0.0f;
+        const float lead = !section->framed ? 0.0f : section->panes.empty() ? rise + extra : rise - snap(f, 1.0f) + extra;
+        if (section->fullWidth) {
+            const float tallest = *std::max_element(heights.begin(), heights.end());
+            const float y = base + (section->framed || tallest <= 0.0f ? tallest : tallest - gap + snap(f, card ? 2.0f : 4.0f));
+            level();
+            section->stretch = 0.0f;
+            drawSection(f, *section, {pos.x, y + lead}, width);
+            base = y + lead + used + gap;
+            std::fill(heights.begin(), heights.end(), 0.0f);
+            continue;
+        }
+        int column = section->column;
+        if (column < 0 || column >= columns)
+            column = int(std::min_element(heights.begin(), heights.end()) - heights.begin());
+        const std::size_t slot = std::size_t(column);
+        if (last[slot])
+            last[slot]->stretch = 0.0f;
+        drawSection(f, *section, {starts[slot], base + heights[slot] + lead}, widths[slot]);
+        heights[slot] += lead + used + section->stretch + gap;
+        natural[slot] += lead + used + gap;
+        last[slot] = section.get();
+    }
+    const float total = base + *std::max_element(heights.begin(), heights.end()) - gap - pos.y;
+    level();
+    return total;
+}
+
+PageData* shownPage(WindowData& w) {
+    if (w.data.empty())
+        return nullptr;
+    w.shownTab = std::clamp(w.shownTab, 0, int(w.data.size()) - 1);
+    TabData& tab = *w.data[std::size_t(w.shownTab)];
+    if (tab.data.empty())
+        return nullptr;
+    w.shownPage = std::clamp(w.shownPage, 0, int(tab.data.size()) - 1);
+    return tab.data[std::size_t(w.shownPage)].get();
+}
+
+void drawWindow(LibraryData& lib, WindowData& w) {
+    ImGuiIO& io = ImGui::GetIO();
+    const float scale = lib.config.scale;
+    Frame f;
+    f.lib = &lib;
+    f.window = &w;
+    f.scale = scale;
+
+    const float target = w.config.visible ? 1.0f : 0.0f;
+    if (!w.config.animated)
+        w.visibility = target;
+    else if (w.visibility < target)
+        w.visibility = std::min(w.visibility + lib.dt / 0.18f, target);
+    else
+        w.visibility = std::max(w.visibility - lib.dt / 0.14f, target);
+    if (w.visibility <= 0.0f)
+        return;
+    f.alpha = w.visibility * w.config.opacity;
+    f.interactive = w.config.visible;
+
+    const float t = snap(f, 1.0f);
+    const bool tabbed = !w.panel && !w.implicitTab && !w.data.empty();
+    const float band = w.panel && w.config.title.empty() ? 4.0f : tabbed ? titleBand : titleBand - 1.0f;
+    const float chromeTop = snap(f, band) + (tabbed ? 4 * t + snap(f, tabHeight) : 5 * t);
+    PageData* page = w.panel ? nullptr : shownPage(w);
+    const bool subtabs = tabbed && page && w.data[std::size_t(w.shownTab)]->data.size() > 1;
+
+    ImVec2 wanted(snap(f, w.size.x), snap(f, w.size.y));
+    if (w.config.autoHeight || w.panel) {
+        const float inner = w.bodyHeight < 0.0f ? snap(f, 40.0f) : w.bodyHeight;
+        wanted.y = chromeTop + inner + snap(f, frameSide) + snap(f, w.panel ? 6.0f : tabbed ? 5.0f : 3.0f);
+    }
+    if (w.shownSize.x <= 0.0f)
+        w.shownSize = wanted;
+    const float k = 1.0f - std::exp(-9.0f * lib.dt);
+    w.shownSize.x += (wanted.x - w.shownSize.x) * (w.config.animated ? k : 1.0f);
+    w.shownSize.y += (wanted.y - w.shownSize.y) * (w.config.animated ? k : 1.0f);
+    const ImVec2 size(std::floor(w.shownSize.x + 0.5f), std::floor(w.shownSize.y + 0.5f));
+    if (!w.placed) {
+        w.position = w.config.position.x < 0.0f ? ImVec2(std::floor((io.DisplaySize.x - size.x) * 0.5f), std::floor((io.DisplaySize.y - size.y) * 0.5f)) : ImVec2(w.config.position.x, w.config.position.y);
+        w.placed = true;
+    }
+    ImVec2 origin = w.position;
+    if (!w.panel && w.config.autoHeight && w.config.position.x < 0.0f)
+        origin = {std::floor(w.position.x + (snap(f, w.size.x) - size.x) * 0.5f), w.position.y};
+
+    char name[48];
+    std::snprintf(name, sizeof name, "##ui%p", static_cast<void*>(&w));
+    ImGui::SetNextWindowPos(origin);
+    ImGui::SetNextWindowSize(size);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, {1.0f, 1.0f});
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav;
+    if (!w.config.visible)
+        windowFlags |= ImGuiWindowFlags_NoInputs;
+    const bool began = ImGui::Begin(name, nullptr, windowFlags);
+    ImGui::PopStyleVar(4);
+    if (!began) {
+        ImGui::End();
+        return;
+    }
+    f.dl = ImGui::GetWindowDrawList();
+    const Theme& th = theme(f);
+    const ImVec2 a = origin;
+    const ImVec2 b(origin.x + size.x, origin.y + size.y);
+    const float side = snap(f, frameSide);
+
+    drawFrame(f, a, b, band, !tabbed);
+    const ImVec2 ia(a.x + side, a.y + snap(f, band) + (tabbed ? 4 : 5) * t);
+    const ImVec2 ib(b.x - side, b.y - side);
+    fill(f, ia, ib, w.panel ? th.well : th.page);
+
+    if (band > 4.0f)
+        waveTitle(f, {a.x + snap(f, 9.0f), a.y + snap(f, 3.0f)}, w.config.title, w.config.titleWave && th.shimmer, 2.5f);
+    if (w.config.controls) {
+        const ImVec2 close(b.x - snap(f, 16.0f), a.y + snap(f, 7.0f));
+        const ImVec2 minimise(b.x - snap(f, 32.0f), close.y);
+        const Hit hc = hit(f, "close", {close.x - 3 * t, close.y - 3 * t}, {close.x + snap(f, 11.0f), close.y + snap(f, 11.0f)});
+        const Hit hm = hit(f, "minimise", {minimise.x - 3 * t, close.y - 3 * t}, {minimise.x + snap(f, 11.0f), close.y + snap(f, 11.0f)});
+        const Color idle = shade(th.frameEdge, 0.95f);
+        const Color cc = mix(idle, th.text, animate(f, ImGui::GetID("closeHover"), hc.hovered ? 1.0f : 0.0f, 0.15f));
+        const Color mc = mix(idle, th.text, animate(f, ImGui::GetID("minimiseHover"), hm.hovered ? 1.0f : 0.0f, 0.15f));
+        fill(f, {minimise.x + t, close.y + 4 * t}, {minimise.x + 9 * t, close.y + 5 * t}, th.outline);
+        fill(f, {minimise.x, close.y + 3 * t}, {minimise.x + 8 * t, close.y + 4 * t}, mc);
+        for (int pass = 0; pass < 3; ++pass)
+            for (int row = 0; row < 8; ++row) {
+                const int inset = row < 4 ? row : 7 - row;
+                for (const int column : {inset, 7 - inset}) {
+                    const ImVec2 p(close.x + float(column) * t, close.y + float(row) * t);
+                    if (pass == 0)
+                        fill(f, {p.x + t, p.y + t}, {p.x + 2 * t, p.y + 2 * t}, th.outline);
+                    else if (pass == 1)
+                        fill(f, {p.x - t, p.y}, {p.x + 2 * t, p.y + t}, {cc.r, cc.g, cc.b, 0.31f});
+                    else
+                        fill(f, p, {p.x + t, p.y + t}, cc);
+                }
+            }
+        if (hc.clicked || hm.clicked) {
+            w.config.visible = false;
+            if (hc.clicked && w.closed)
+                w.closed();
+        }
+    }
+    if (w.config.draggable) {
+        const Hit drag = hit(f, "drag", a, {b.x - (w.config.controls ? snap(f, 44.0f) : 0.0f), a.y + snap(f, band) + 3 * t});
+        if (drag.held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            w.position.x += io.MouseDelta.x;
+            w.position.y += io.MouseDelta.y;
+        }
+    }
+
+    if (w.panel) {
+        Frame body = f;
+        if (w.bodyHeight < 0.0f)
+            body.alpha = 0.0f;
+        ImGui::PushID("body");
+        w.bodyHeight = drawGroup(body, *w.panelBody, {ia.x + snap(f, 4.0f), ia.y + snap(f, 4.0f)}, ib.x - ia.x - snap(f, 8.0f));
+        ImGui::PopID();
+        ImGui::End();
+        return;
+    }
+
+    float top = ia.y;
+    if (tabbed) {
+        const int count = int(w.data.size());
+        w.selected->value = std::clamp(w.selected->value, 0, count - 1);
+        const float cell = (ib.x - ia.x + 2 * t) / float(count);
+        fill(f, {ia.x, top}, {ib.x, top + t}, th.frameLine);
+        fill(f, {ia.x, top + t}, {ib.x, top + 2 * t}, shade(th.frameFill, 0.9f));
+        fill(f, {ia.x, top + 2 * t}, {ib.x, top + snap(f, tabHeight) - 2 * t}, shade(th.page, 0.86f));
+        fill(f, {ia.x, top + snap(f, tabHeight) - 2 * t}, {ib.x, top + snap(f, tabHeight) - t}, th.frameLine);
+        fill(f, {ia.x, top + snap(f, tabHeight) - t}, {ib.x, top + snap(f, tabHeight)}, th.outline);
+        for (int i = 0; i < count; ++i) {
+            const float x0 = std::floor(ia.x - t + cell * float(i));
+            const float x1 = std::floor(ia.x - t + cell * float(i + 1));
+            const bool active = w.selected->value == i;
+            ImGui::PushID(i);
+            const Hit h = hit(f, "tab", {x0 + t, top}, {x1, top + snap(f, tabHeight)});
+            const float hover = animate(f, ImGui::GetID("hover"), h.hovered && !active ? 1.0f : 0.0f, 0.12f);
+            ImGui::PopID();
+            if (h.clicked)
+                w.selected->assign(i);
+            if (i < count - 1)
+                fill(f, {x1 - t, top + t}, {x1, top + snap(f, tabHeight) - 2 * t}, th.frameLine);
+            if (active) {
+                fill(f, {std::max(x0, ia.x - t) , top}, {x1 - t, top + snap(f, tabHeight)}, th.outline);
+                fill(f, {std::max(x0 + t, ia.x), top}, {x1 - 2 * t, top + snap(f, tabHeight)}, th.page);
+                accentLine(f, {std::max(x0 + t, ia.x), top}, x1 - 2 * t - std::max(x0 + t, ia.x), true);
+            } else if (hover > 0.0f) {
+                fill(f, {x0 + t, top + 2 * t}, {x1 - t, top + snap(f, tabHeight) - 2 * t}, {1.0f, 1.0f, 1.0f, 0.025f * hover});
+            }
+            ImFont* font = boldFont(f);
+            const std::string& label = w.data[std::size_t(i)]->label;
+            textCentred(f, font, x0, x1 - t, top + snap(f, active ? 3.0f : 4.0f), active ? th.text : mix(th.textDim, th.text, 0.04f + 0.25f * hover), label);
+        }
+        top += snap(f, tabHeight);
+    }
+
+    if (w.shownTab != w.selected->value && !w.fadingOut && tabbed)
+        w.fadingOut = true;
+    if (tabbed) {
+        TabData& tab = *w.data[std::size_t(std::clamp(w.shownTab, 0, int(w.data.size()) - 1))];
+        if (w.shownTab == w.selected->value && w.shownPage != tab.selected->value && !w.fadingOut)
+            w.fadingOut = true;
+    }
+    if (w.fadingOut) {
+        w.fade -= lib.dt * th.animationSpeed / 0.1f;
+        if (w.fade <= 0.0f || !w.config.animated) {
+            w.fade = w.config.animated ? -0.6f : 1.0f;
+            w.fadingOut = false;
+            w.shownTab = w.selected->value;
+            if (!w.data.empty())
+                w.shownPage = w.data[std::size_t(std::clamp(w.shownTab, 0, int(w.data.size()) - 1))]->selected->value;
+            page = shownPage(w);
+        }
+    } else if (w.fade < 1.0f) {
+        w.fade = w.config.animated ? std::min(w.fade + lib.dt * th.animationSpeed / 0.167f, 1.0f) : 1.0f;
+    }
+
+    if (subtabs) {
+        TabData& tab = *w.data[std::size_t(w.shownTab)];
+        const int count = int(tab.data.size());
+        const float left = ia.x + snap(f, pageMargin);
+        const float cell = (ib.x - ia.x - 2 * snap(f, pageMargin)) / float(count);
+        for (int i = 0; i < count; ++i) {
+            const PageData& sub = *tab.data[std::size_t(i)];
+            const bool active = tab.selected->value == i;
+            ImFont* font = active ? boldFont(f) : regularFont(f);
+            const ImVec2 glyph = iconSize(f, sub.icon);
+            const float labelWidth = measure(font, sub.label.c_str()).x;
+            const float group = labelWidth + (sub.icon != Icon::None ? glyph.x + snap(f, 5.0f) : 0.0f);
+            const float x = std::floor(left + cell * (float(i) + 0.5f) - group * 0.5f);
+            ImGui::PushID(1000 + i);
+            const Hit h = hit(f, "subtab", {std::floor(left + cell * float(i)), top}, {std::floor(left + cell * float(i + 1)), top + snap(f, subtabHeight)});
+            const float hover = animate(f, ImGui::GetID("hover"), h.hovered ? 1.0f : 0.0f, 0.1f);
+            ImGui::PopID();
+            if (h.clicked)
+                tab.selected->assign(i);
+            const Color c = active ? th.text : mix(th.textDim, th.text, 0.5f * hover);
+            const float ty = top + snap(f, active ? 4.0f : 5.0f);
+            if (sub.icon != Icon::None) {
+                const assets::IconBitmap* bitmap = findIcon(sub.icon);
+                drawIcon(f, sub.icon, {x, top + snap(f, 4.0f + float(bitmap ? bitmap->top : 0))}, c);
+            }
+            plainText(f, font, {x + group - labelWidth, ty}, c, sub.label.c_str());
+        }
+        top += snap(f, subtabHeight);
+    }
+
+    const ImVec2 va(ia.x, top);
+    const ImVec2 vb(ib.x, ib.y - (tabbed ? snap(f, 9.0f) : t));
+    if (page) {
+        Frame body = f;
+        body.alpha = f.alpha * std::clamp(w.fade, 0.0f, 1.0f);
+        const float margin = snap(f, pageMargin);
+        const float view = vb.y - va.y;
+        const bool footer = tabbed && !w.config.footerTitle.empty();
+        const float limit = std::max(page->contentHeight + (footer ? snap(f, 27.0f) : margin) - view, 0.0f);
+        page->scrollTarget = std::clamp(page->scrollTarget, 0.0f, limit);
+        page->scroll += (page->scrollTarget - page->scroll) * (1.0f - std::exp(-18.0f * lib.dt));
+        if (std::fabs(page->scrollTarget - page->scroll) < 0.5f)
+            page->scroll = page->scrollTarget;
+        const float offset = std::floor(page->scroll);
+        if (th.grid && tabbed) {
+            const float pitch = snap(f, 5.0f);
+            const float gridTop = va.y - (subtabs ? snap(f, subtabHeight) : 0.0f);
+            for (float gx = va.x + t; gx < vb.x; gx += pitch)
+                fill(f, {gx, gridTop}, {gx + t, vb.y}, {1.0f, 1.0f, 1.0f, 0.008f});
+        }
+        ImGui::PushClipRect({va.x, va.y - (tabbed ? snap(f, 4.0f) : 0.0f)}, vb, true);
+        const float inset = tabbed ? margin : snap(f, 3.0f);
+        ImGui::PushID(page);
+        const float lead = tabbed ? -snap(f, 2.0f) : 0.0f;
+        const float used = layoutSections(body, *page, {va.x + inset, va.y + lead - offset}, vb.x - va.x - 2 * inset, w.config.columns, w.config.columnWeights);
+        ImGui::PopID();
+        page->contentHeight = used + lead;
+        ImGui::PopClipRect();
+        if (!w.config.autoHeight && f.interactive && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(va, vb) && io.MouseWheel != 0.0f)
+            page->scrollTarget -= io.MouseWheel * snap(f, 45.0f);
+        if (w.config.autoHeight)
+            w.bodyHeight = used;
+        if (limit > 0.0f && !w.config.autoHeight) {
+            const float fadeSize = snap(f, 10.0f);
+            const Color clear = {th.page.r, th.page.g, th.page.b, 0.0f};
+            const Color veil = {th.page.r, th.page.g, th.page.b, 0.7f};
+            if (offset > 0.0f)
+                fillV(f, va, {vb.x, va.y + fadeSize}, veil, clear);
+            if (offset < limit - 1.0f)
+                fillV(f, {va.x, vb.y - fadeSize}, vb, clear, veil);
+            const float thumb = std::max(std::floor(view * view / (view + limit)), snap(f, 16.0f));
+            const float y = va.y + std::floor((view - thumb) * (offset / limit));
+            const float moved = std::fabs(y - page->thumbTop) + std::fabs(thumb - page->thumbSize);
+            page->thumbTop = y;
+            page->thumbSize = thumb;
+            page->trail = moved > 0.0f ? 1.0f : std::max(page->trail - lib.dt / 2.5f, 0.0f);
+            const float dim = std::clamp(page->trail * 5.0f, 0.0f, 1.0f);
+            if (dim > 0.0f)
+                fill(f, {vb.x - snap(f, 3.0f), va.y}, {vb.x - t, vb.y}, {0.031f, 0.031f, 0.031f, dim});
+            fill(f, {vb.x - snap(f, 4.0f), y}, {vb.x - snap(f, 3.0f), y + thumb}, {1.0f, 1.0f, 1.0f, 0.065f});
+            fill(f, {vb.x - snap(f, 3.0f), y}, {vb.x - t, y + thumb}, grey(85.0f));
+        }
+    }
+
+    if (!w.config.footerTitle.empty() && tabbed) {
+        const float nameWidth = measure(boldFont(f), w.config.footerTitle.c_str()).x;
+        const float detailWidth = measure(regularFont(f), w.config.footerText.c_str()).x;
+        const bool picture = w.config.footerImage != ImTextureID{};
+        const float textX = snap(f, picture ? 36.0f : 8.0f);
+        const ImVec2 ca(ia.x + 2 * t, ib.y - snap(f, 36.0f));
+        const ImVec2 cb(ca.x + textX + std::max(nameWidth, detailWidth) + snap(f, 5.0f), ib.y - 2 * t);
+        outline(f, ca, cb, th.frameLine);
+        fill(f, {ca.x + t, ca.y + t}, {cb.x - t, cb.y - t}, th.outline);
+        fillV(f, {ca.x + 2 * t, ca.y + 2 * t}, {cb.x - 2 * t, cb.y - 2 * t}, th.panelTop, th.panelBottom);
+        if (picture)
+            f.dl->AddImage(w.config.footerImage, {ca.x + snap(f, 4.0f), ca.y + snap(f, 4.0f)}, {ca.x + snap(f, 30.0f), ca.y + snap(f, 30.0f)}, {0.0f, 0.0f}, {1.0f, 1.0f}, pack({1.0f, 1.0f, 1.0f, 1.0f}, f.alpha));
+        waveTitle(f, {ca.x + textX + t, ca.y + snap(f, 2.0f)}, w.config.footerTitle, th.shimmer, 0.0f);
+        text(f, regularFont(f), {ca.x + textX + t, ca.y + snap(f, 17.0f)}, th.textDim, w.config.footerText);
+    }
+
+    if (w.config.resizable && !w.config.autoHeight) {
+        const ImVec2 ga(b.x - snap(f, 12.0f), b.y - snap(f, 12.0f));
+        const Hit grip = hit(f, "grip", ga, b);
+        if (grip.hovered || grip.held)
+            fill(f, {b.x - snap(f, 12.0f), b.y - snap(f, 12.0f)}, {b.x - snap(f, 9.0f), b.y - snap(f, 9.0f)}, accentOf(f));
+        if (grip.held) {
+            w.size.x = std::clamp(w.size.x + io.MouseDelta.x / scale, w.config.minSize.x, w.config.maxSize.x);
+            w.size.y = std::clamp(w.size.y + io.MouseDelta.y / scale, w.config.minSize.y, w.config.maxSize.y);
+            w.shownSize = {snap(f, w.size.x), snap(f, w.size.y)};
+        }
+    }
+    ImGui::End();
+}
+
+ImVec2 cornerOrigin(Corner corner, ImVec2 size, ImVec2 display, float margin) {
+    const bool right = corner == Corner::TopRight || corner == Corner::BottomRight;
+    const bool centre = corner == Corner::TopCenter || corner == Corner::BottomCenter;
+    const bool bottom = corner == Corner::BottomLeft || corner == Corner::BottomCenter || corner == Corner::BottomRight;
+    const float x = centre ? std::floor((display.x - size.x) * 0.5f) : right ? display.x - size.x - margin : margin;
+    return {x, bottom ? display.y - size.y - margin : margin};
+}
+
+void drawWatermark(LibraryData& lib) {
+    if (!lib.hasWatermark || !lib.watermark.visible)
+        return;
+    Frame f;
+    f.lib = &lib;
+    f.scale = lib.config.scale;
+    f.dl = ImGui::GetForegroundDrawList();
+    const Theme& th = theme(f);
+    float width = snap(f, 16.0f) + iconSize(f, lib.watermark.icon).x + snap(f, 8.0f) + measure(boldFont(f), lib.watermark.title.c_str()).x;
+    for (const std::string& field : lib.watermark.fields)
+        width += snap(f, 22.0f) + measure(regularFont(f), field.c_str()).x;
+    const ImVec2 size(width + snap(f, 26.0f), snap(f, 40.0f));
+    const ImVec2 a = cornerOrigin(lib.watermark.corner, size, ImGui::GetIO().DisplaySize, snap(f, 8.0f));
+    const ImVec2 b(a.x + size.x, a.y + size.y);
+    drawFrame(f, a, b, 4.0f, true);
+    fill(f, {a.x + snap(f, frameSide), a.y + snap(f, 9.0f)}, {b.x - snap(f, frameSide), b.y - snap(f, frameSide)}, th.well);
+    float x = a.x + snap(f, 15.0f);
+    drawIcon(f, lib.watermark.icon, {x, a.y + snap(f, 12.0f)}, mix(th.accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.55f), th.accent);
+    x += iconSize(f, lib.watermark.icon).x + snap(f, 8.0f);
+    text(f, boldFont(f), {x, a.y + snap(f, 13.0f)}, th.text, lib.watermark.title);
+    x += measure(boldFont(f), lib.watermark.title.c_str()).x;
+    for (const std::string& field : lib.watermark.fields) {
+        text(f, regularFont(f), {x + snap(f, 8.0f), a.y + snap(f, 13.0f)}, th.textDisabled, "/");
+        x += snap(f, 22.0f);
+        text(f, regularFont(f), {x, a.y + snap(f, 13.0f)}, th.textDim, field);
+        x += measure(regularFont(f), field.c_str()).x;
+    }
+}
+
+void drawToasts(LibraryData& lib) {
+    Frame f;
+    f.lib = &lib;
+    f.scale = lib.config.scale;
+    f.dl = ImGui::GetForegroundDrawList();
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const Corner corner = lib.config.notificationCorner;
+    const bool bottom = corner == Corner::BottomLeft || corner == Corner::BottomCenter || corner == Corner::BottomRight;
+    float cursor = bottom ? display.y - snap(f, 8.0f) : snap(f, 8.0f);
+    for (Toast& toast : lib.toasts) {
+        toast.age += lib.dt;
+        const bool leaving = toast.age > toast.note.duration;
+        toast.shown = std::clamp(toast.shown + (leaving ? -lib.dt / 0.25f : lib.dt / 0.2f), 0.0f, 1.0f);
+        const bool titled = !toast.note.title.empty();
+        const float maxText = snap(f, 250.0f);
+        const std::vector<std::string> lines = wrap(regularFont(f), toast.note.text, maxText);
+        float textWidth = titled ? measure(boldFont(f), toast.note.title.c_str()).x : 0.0f;
+        for (const std::string& line : lines)
+            textWidth = std::max(textWidth, measure(regularFont(f), line.c_str()).x);
+        const ImVec2 size(textWidth + snap(f, 34.0f), snap(f, 10.0f) + (titled ? snap(f, 16.0f) : 0.0f) + float(lines.size()) * snap(f, 14.0f) + snap(f, 2.0f));
+        const ImVec2 slot = cornerOrigin(corner, size, display, snap(f, 8.0f));
+        const float ease = toast.shown * toast.shown * (3.0f - 2.0f * toast.shown);
+        const float slide = (1.0f - ease) * snap(f, 14.0f) * (corner == Corner::TopLeft || corner == Corner::BottomLeft ? -1.0f : corner == Corner::TopCenter || corner == Corner::BottomCenter ? 0.0f : 1.0f);
+        const ImVec2 a(std::floor(slot.x + slide), bottom ? cursor - size.y : cursor);
+        const ImVec2 b(a.x + size.x, a.y + size.y);
+        f.alpha = ease;
+        fill(f, a, b, th.outline);
+        fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.frameLine);
+        fillV(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelTop, th.panelBottom);
+        accentLine(f, {a.x + t, a.y + t}, size.x - 2 * t);
+        drawIcon(f, toast.note.icon, {a.x + snap(f, 9.0f), a.y + snap(f, 8.0f)}, mix(th.accent, {1.0f, 1.0f, 1.0f, 1.0f}, 0.4f), th.accent);
+        float y = a.y + snap(f, 6.0f);
+        if (titled) {
+            text(f, boldFont(f), {a.x + snap(f, 24.0f), y}, th.text, toast.note.title);
+            y += snap(f, 16.0f);
+        }
+        for (const std::string& line : lines) {
+            text(f, regularFont(f), {a.x + snap(f, 24.0f), y}, titled ? th.textDim : th.text, line);
+            y += snap(f, 14.0f);
+        }
+        const float advance = (size.y + snap(f, 4.0f)) * ease;
+        cursor += bottom ? -advance : advance;
+    }
+    lib.toasts.erase(std::remove_if(lib.toasts.begin(), lib.toasts.end(), [](const Toast& toast) { return toast.age > toast.note.duration && toast.shown <= 0.0f; }), lib.toasts.end());
+}
+
+void drawTooltip(LibraryData& lib) {
+    if (lib.tooltip.empty())
+        return;
+    Frame f;
+    f.lib = &lib;
+    f.scale = lib.config.scale;
+    f.dl = ImGui::GetForegroundDrawList();
+    const Theme& th = theme(f);
+    const float t = snap(f, 1.0f);
+    const std::vector<std::string> lines = wrap(regularFont(f), lib.tooltip, snap(f, 260.0f));
+    float width = 0.0f;
+    for (const std::string& line : lines)
+        width = std::max(width, measure(regularFont(f), line.c_str()).x);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const ImVec2 a(std::floor(mouse.x + snap(f, 14.0f)), std::floor(mouse.y + snap(f, 12.0f)));
+    const ImVec2 b(a.x + width + snap(f, 14.0f), a.y + float(lines.size()) * snap(f, lineHeight) + snap(f, 9.0f));
+    fill(f, a, b, th.outline);
+    fill(f, {a.x + t, a.y + t}, {b.x - t, b.y - t}, th.frameLine);
+    fill(f, {a.x + 2 * t, a.y + 2 * t}, {b.x - 2 * t, b.y - 2 * t}, th.panelBottom);
+    float y = a.y + snap(f, 4.0f);
+    for (const std::string& line : lines) {
+        text(f, regularFont(f), {a.x + snap(f, 7.0f), y}, th.textDim, line);
+        y += snap(f, lineHeight);
+    }
+    lib.tooltip.clear();
+}
+
+void updateBindings(LibraryData& lib) {
+    Registry& registry = *lib.registry;
+    const std::shared_ptr<BindEntry> listening = registry.listening.lock();
+    if (listening) {
+        const ImGuiKey key = pressedKey();
+        if (key != ImGuiKey_None) {
+            Binding next = listening->binding->value;
+            next.key = key == ImGuiKey_Escape ? ImGuiKey_None : key;
+            listening->binding->assign(next);
+            registry.listening.reset();
+        }
+    }
+    const bool typing = ImGui::GetIO().WantTextInput;
+    for (std::size_t i = 0; i < registry.bindings.size();) {
+        const std::shared_ptr<BindEntry> entry = registry.bindings[i].lock();
+        if (!entry) {
+            registry.bindings.erase(registry.bindings.begin() + std::ptrdiff_t(i));
+            continue;
+        }
+        ++i;
+        const Binding& binding = entry->binding->value;
+        const std::shared_ptr<State<bool>> target = entry->target.lock();
+        if (binding.mode == BindMode::Always) {
+            *entry->active = true;
+        } else if (binding.key == ImGuiKey_None || listening || typing) {
+            if (binding.mode == BindMode::Hold)
+                *entry->active = false;
+            continue;
+        } else if (binding.mode == BindMode::Hold) {
+            *entry->active = ImGui::IsKeyDown(binding.key);
+        } else if (ImGui::IsKeyPressed(binding.key, false)) {
+            *entry->active = target ? !target->value : !*entry->active;
+        } else {
+            if (target)
+                *entry->active = target->value;
+            continue;
+        }
+        if (target)
+            target->assign(*entry->active);
+    }
+}
+
+struct KeybindRowsNode : Node {
+    std::shared_ptr<Registry> registry;
+
+    float draw(Frame& f, ImVec2 pos, float width) override {
+        const Theme& th = theme(f);
+        std::vector<std::pair<std::string, std::shared_ptr<BindEntry>>> rows;
+        for (const std::weak_ptr<BindEntry>& weak : registry->bindings) {
+            const std::shared_ptr<BindEntry> entry = weak.lock();
+            const std::shared_ptr<Flags> owner = entry ? entry->owner.lock() : nullptr;
+            if (owner && entry->binding->value.key != ImGuiKey_None)
+                rows.emplace_back(owner->label, entry);
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& l, const auto& r) { return l.first < r.first; });
+        float y = pos.y;
+        for (const auto& row : rows) {
+            const Color c = *row.second->active ? th.text : th.textDim;
+            text(f, regularFont(f), {pos.x, y}, c, row.first);
+            const std::string tag = keyLabel(row.second->binding->value.key);
+            tightText(f, regularFont(f), {pos.x + width + snap(f, 1.0f) - tightWidth(f, regularFont(f), tag), y}, c, tag);
+            y += snap(f, 16.0f);
+        }
+        return std::max(y - pos.y, snap(f, 16.0f));
+    }
+};
+
+template <class T, class N>
+std::shared_ptr<N> makeNode(GroupData& group, const std::string& label, bool enabled) {
+    auto node = std::make_shared<N>();
+    node->flags = std::make_shared<T>();
+    node->flags->label = label;
+    node->flags->enabled = enabled;
+    group.nodes.push_back(node);
+    return node;
+}
+
+template <class T, class N>
+std::shared_ptr<State<T>> makeState(const std::shared_ptr<N>& node, const T& value) {
+    auto state = std::static_pointer_cast<State<T>>(node->flags);
+    state->value = value;
+    state->initial = value;
+    return state;
+}
+
+std::shared_ptr<BindEntry> makeBinding(Registry& registry, Binding value, const std::shared_ptr<Flags>& owner) {
+    auto entry = std::make_shared<BindEntry>();
+    entry->binding = std::make_shared<State<Binding>>();
+    entry->binding->value = value;
+    entry->binding->initial = value;
+    entry->active = std::make_shared<bool>(false);
+    entry->owner = owner;
+    registry.bindings.push_back(entry);
+    return entry;
+}
+
+void nudgeGlyph(ImFont* font, ImWchar codepoint, float lift, float advance, float shift = 0.0f) {
+    ImFontGlyph* glyph = const_cast<ImFontGlyph*>(font->FindGlyphNoFallback(codepoint));
+    if (!glyph)
+        return;
+    glyph->X0 += shift;
+    glyph->X1 += shift;
+    glyph->Y0 += lift;
+    glyph->Y1 += lift;
+    if (advance > 0.0f) {
+        glyph->AdvanceX = advance;
+        font->IndexAdvanceX[int(codepoint)] = advance;
+    }
+}
+
+ImFont* loadFont(const std::string& directory, const char* file, float size) {
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    const std::string path = directory + "/" + file;
+    std::FILE* probe = nullptr;
+#ifdef _MSC_VER
+    fopen_s(&probe, path.c_str(), "rb");
+#else
+    probe = std::fopen(path.c_str(), "rb");
+#endif
+    if (!probe)
+        return nullptr;
+    std::fclose(probe);
+    static const ImWchar ranges[] = {0x0020, 0x00FF, 0x2212, 0x2212, 0};
+    ImFontConfig config;
+    config.PixelSnapH = true;
+    config.OversampleH = 1;
+    config.OversampleV = 1;
+    config.FontBuilderFlags = freetypeMonochrome | freetypeMonoHinting;
+    return atlas->AddFontFromFileTTF(path.c_str(), size, &config, ranges);
+}
+
+std::string systemFontDirectory() {
+    std::string root;
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, "WINDIR") == 0 && value) {
+        root = value;
+        std::free(value);
+    }
+#else
+    if (const char* value = std::getenv("WINDIR"))
+        root = value;
+#endif
+    return root.empty() ? root : root + "/Fonts";
+}
+
+}
+
+}
+
+using namespace detail;
+
+Group::Group(std::shared_ptr<GroupData> data) : data_(std::move(data)) {}
+
+Toggle Group::addToggle(ToggleConfig config) {
+    auto node = makeNode<State<bool>, ToggleNode>(*data_, config.label, config.enabled);
+    node->state = makeState<bool>(node, config.value);
+    node->tooltip = std::move(config.tooltip);
+    node->registry = data_->registry;
+    return Toggle(node->state, node);
+}
+
+Keybind Toggle::addKeybind(Binding binding) const {
+    auto node = std::static_pointer_cast<ToggleNode>(node_);
+    auto entry = makeBinding(*node->registry, binding, node->flags);
+    entry->target = node->state;
+    node->keys.push_back(entry);
+    return Keybind(entry->binding, entry->active);
+}
+
+Value<Color> Toggle::addColor(Color color) const {
+    auto node = std::static_pointer_cast<ToggleNode>(node_);
+    auto state = std::make_shared<State<Color>>();
+    state->value = color;
+    state->initial = color;
+    node->colors.push_back(state);
+    return Value<Color>(state);
+}
+
+Group& Toggle::children() const {
+    auto node = std::static_pointer_cast<ToggleNode>(node_);
+    if (!node->childrenGroup) {
+        node->children = std::make_shared<GroupData>();
+        node->children->registry = node->registry;
+        node->childrenGroup = std::make_unique<Group>(node->children);
+    }
+    return *node->childrenGroup;
+}
+
+Group& Toggle::options() const {
+    auto node = std::static_pointer_cast<ToggleNode>(node_);
+    if (!node->optionsGroup) {
+        node->options = std::make_shared<GroupData>();
+        node->options->registry = node->registry;
+        node->optionsGroup = std::make_unique<Group>(node->options);
+    }
+    return *node->optionsGroup;
+}
+
+Value<int> Toggle::addStepper(StepperConfig config) const {
+    auto node = std::static_pointer_cast<ToggleNode>(node_);
+    StepperPart part;
+    part.state = std::make_shared<State<int>>();
+    part.state->value = config.value;
+    part.state->initial = config.value;
+    part.low = config.min;
+    part.high = config.max;
+    part.step = config.step;
+    node->steppers.push_back(part);
+    return Value<int>(part.state);
+}
+
+Value<int> Group::addStepper(StepperConfig config) {
+    auto node = makeNode<State<int>, StepperNode>(*data_, config.label, config.enabled);
+    node->part.state = makeState<int>(node, config.value);
+    node->part.low = config.min;
+    node->part.high = config.max;
+    node->part.step = config.step;
+    return Value<int>(node->part.state);
+}
+
+Value<int> Group::addSliderInt(SliderIntConfig config) {
+    auto node = makeNode<State<int>, SliderNode<int>>(*data_, config.label, config.enabled);
+    node->state = makeState<int>(node, config.value);
+    node->low = config.min;
+    node->high = config.max;
+    node->format = std::move(config.format);
+    node->style = config.style;
+    node->buttons = config.buttons;
+    node->showRange = config.showRange;
+    node->valueBelow = config.valueBelow;
+    node->fillFromZero = config.fillFromZero;
+    return Value<int>(node->state);
+}
+
+Value<float> Group::addSliderFloat(SliderFloatConfig config) {
+    auto node = makeNode<State<float>, SliderNode<float>>(*data_, config.label, config.enabled);
+    node->state = makeState<float>(node, config.value);
+    node->low = config.min;
+    node->high = config.max;
+    node->step = config.step;
+    node->format = std::move(config.format);
+    node->style = config.style;
+    node->buttons = config.buttons;
+    node->showRange = config.showRange;
+    node->valueBelow = config.valueBelow;
+    node->fillFromZero = config.fillFromZero;
+    return Value<float>(node->state);
+}
+
+Value<float> Group::addProgress(ProgressConfig config) {
+    auto node = makeNode<State<float>, ProgressNode>(*data_, config.label, true);
+    node->state = makeState<float>(node, config.value);
+    node->showPercent = config.showPercent;
+    return Value<float>(node->state);
+}
+
+Value<int> Group::addDropdown(DropdownConfig config) {
+    auto node = makeNode<State<int>, DropdownNode>(*data_, config.label, config.enabled);
+    node->single = makeState<int>(node, config.selected);
+    node->items = std::move(config.items);
+    return Value<int>(node->single);
+}
+
+Value<std::vector<int>> Group::addMultiDropdown(MultiDropdownConfig config) {
+    auto node = makeNode<State<std::vector<int>>, DropdownNode>(*data_, config.label, config.enabled);
+    std::sort(config.selected.begin(), config.selected.end());
+    node->multi = makeState<std::vector<int>>(node, config.selected);
+    node->items = std::move(config.items);
+    return Value<std::vector<int>>(node->multi);
+}
+
+Value<Color> Group::addColor(ColorConfig config) {
+    auto node = makeNode<State<Color>, ColorNode>(*data_, config.label, config.enabled);
+    node->state = makeState<Color>(node, config.value);
+    return Value<Color>(node->state);
+}
+
+Keybind Group::addKeybind(KeybindConfig config) {
+    auto node = makeNode<Flags, KeybindNode>(*data_, config.label, config.enabled);
+    node->entry = makeBinding(*data_->registry, config.value, node->flags);
+    return Keybind(node->entry->binding, node->entry->active);
+}
+
+Value<std::string> Group::addTextInput(TextInputConfig config) {
+    auto node = makeNode<State<std::string>, TextInputNode>(*data_, config.label, config.enabled);
+    node->state = makeState<std::string>(node, config.value);
+    node->buffer = config.value;
+    node->synced = config.value;
+    node->placeholder = std::move(config.placeholder);
+    node->icon = config.icon;
+    node->password = config.password;
+    return Value<std::string>(node->state);
+}
+
+List Group::addList(ListConfig config) {
+    auto node = makeNode<State<int>, ListNode>(*data_, std::string(), config.enabled);
+    node->state = makeState<int>(node, config.selected);
+    node->items = std::move(config.items);
+    node->placeholder = std::move(config.placeholder);
+    node->summary = std::move(config.summary);
+    node->visibleRows = std::max(config.visibleRows, 1);
+    node->rowSize = std::max(config.rowHeight, listRowHeight);
+    node->searchable = config.searchable;
+    node->framed = config.framed;
+    return List(node->state, node);
+}
+
+void List::setItems(std::vector<ListItem> items) const {
+    std::static_pointer_cast<ListNode>(node_)->items = std::move(items);
+}
+
+const std::vector<ListItem>& List::items() const {
+    return std::static_pointer_cast<ListNode>(node_)->items;
+}
+
+Item Group::addButton(ButtonConfig config) {
+    auto node = makeNode<Flags, ButtonNode>(*data_, config.label, config.enabled);
+    node->states.push_back(node->flags);
+    node->buttons.push_back(std::move(config));
+    return Item(node->flags);
+}
+
+std::vector<Item> Group::addButtonRow(std::vector<ButtonConfig> buttons) {
+    auto node = makeNode<Flags, ButtonNode>(*data_, std::string(), true);
+    std::vector<Item> items;
+    for (ButtonConfig& config : buttons) {
+        auto flags = std::make_shared<Flags>();
+        flags->label = config.label;
+        flags->enabled = config.enabled;
+        node->states.push_back(flags);
+        node->buttons.push_back(std::move(config));
+        items.emplace_back(flags);
+    }
+    return items;
+}
+
+Label Group::addLabel(LabelConfig config) {
+    auto node = makeNode<Flags, LabelNode>(*data_, config.text, true);
+    node->value = std::move(config.value);
+    node->dim = config.dim;
+    node->bold = config.bold;
+    node->compact = config.compact;
+    node->valueDim = config.valueDim;
+    return Label(node->flags, node);
+}
+
+void Label::setText(std::string value) const {
+    setLabel(std::move(value));
+}
+
+void Label::setValue(std::string value) const {
+    std::static_pointer_cast<LabelNode>(node_)->value = std::move(value);
+}
+
+Item Group::addHeading(HeadingConfig config) {
+    auto node = makeNode<Flags, HeadingNode>(*data_, config.title, true);
+    node->icon = config.icon;
+    node->subtitle = std::move(config.subtitle);
+    return Item(node->flags);
+}
+
+Item Group::addImage(ImageConfig config) {
+    auto node = makeNode<Flags, ImageNode>(*data_, config.title, true);
+    node->config = std::move(config);
+    return Item(node->flags);
+}
+
+Item Group::addCanvas(CanvasConfig config) {
+    auto node = makeNode<Flags, CanvasNode>(*data_, std::string(), true);
+    node->config = std::move(config);
+    return Item(node->flags);
+}
+
+Item Group::addSeparator(bool accent) {
+    auto node = makeNode<Flags, SeparatorNode>(*data_, std::string(), true);
+    node->accent = accent;
+    return Item(node->flags);
+}
+
+Item Group::addSpacing(float height) {
+    auto node = makeNode<Flags, SpacingNode>(*data_, std::string(), true);
+    node->height = height;
+    return Item(node->flags);
+}
+
+Group& Group::addCollapsible(CollapsibleConfig config) {
+    auto node = makeNode<State<bool>, ToggleNode>(*data_, config.label, true);
+    node->state = makeState<bool>(node, config.open);
+    node->registry = data_->registry;
+    node->checkable = false;
+    return Toggle(node->state, node).children();
+}
+
+Section::Section(std::shared_ptr<SectionData> data) : Group(data->body), section_(std::move(data)) {}
+
+Group& Section::pane(int index) {
+    return *section_->paneGroups.at(std::size_t(index));
+}
+
+Value<int> Section::selectedPane() const {
+    return Value<int>(section_->pane);
+}
+
+void Section::setTitle(std::string title) {
+    section_->title = std::move(title);
+}
+
+void Section::setVisible(bool visible) {
+    section_->visible = visible;
+}
+
+Page::Page(std::shared_ptr<PageData> data) : data_(std::move(data)) {}
+
+Section& Page::addSection(SectionConfig config) {
+    auto section = std::make_shared<SectionData>();
+    section->body = std::make_shared<GroupData>();
+    section->body->registry = data_->registry;
+    section->title = std::move(config.title);
+    section->column = config.column;
+    section->fullWidth = config.fullWidth;
+    section->framed = config.framed;
+    for (std::string& label : config.panes) {
+        auto pane = std::make_shared<GroupData>();
+        pane->registry = data_->registry;
+        section->panes.push_back(pane);
+        section->paneGroups.push_back(std::make_unique<Group>(pane));
+        section->paneLabels.push_back(std::move(label));
+    }
+    data_->data.push_back(section);
+    data_->sections.push_back(std::make_unique<Section>(section));
+    return *data_->sections.back();
+}
+
+Section& Page::addSection(std::string title) {
+    SectionConfig config;
+    config.title = std::move(title);
+    return addSection(std::move(config));
+}
+
+Tab::Tab(std::shared_ptr<TabData> data) : data_(std::move(data)) {}
+
+Page& Tab::addSubtab(std::string label, Icon icon) {
+    if (data_->implicitPage) {
+        data_->implicitPage = false;
+        data_->data.front()->label = std::move(label);
+        data_->data.front()->icon = icon;
+        return *data_->pages.front();
+    }
+    auto page = std::make_shared<PageData>();
+    page->registry = data_->registry;
+    page->label = std::move(label);
+    page->icon = icon;
+    data_->data.push_back(page);
+    data_->pages.push_back(std::make_unique<Page>(page));
+    return *data_->pages.back();
+}
+
+Section& Tab::addSection(SectionConfig config) {
+    if (data_->pages.empty()) {
+        addSubtab(std::string(), Icon::None);
+        data_->implicitPage = true;
+    }
+    return data_->pages.front()->addSection(std::move(config));
+}
+
+Section& Tab::addSection(std::string title) {
+    SectionConfig config;
+    config.title = std::move(title);
+    return addSection(std::move(config));
+}
+
+Value<int> Tab::selectedSubtab() const {
+    return Value<int>(data_->selected);
+}
+
+void Tab::setLabel(std::string label) {
+    data_->label = std::move(label);
+}
+
+Window::Window(std::shared_ptr<WindowData> data) : data_(std::move(data)) {}
+
+Tab& Window::addTab(std::string label) {
+    if (data_->implicitTab) {
+        data_->implicitTab = false;
+        data_->data.front()->label = std::move(label);
+        return *data_->tabs.front();
+    }
+    auto tab = std::make_shared<TabData>();
+    tab->registry = data_->lib->registry;
+    tab->label = std::move(label);
+    data_->data.push_back(tab);
+    data_->tabs.push_back(std::make_unique<Tab>(tab));
+    return *data_->tabs.back();
+}
+
+Section& Window::addSection(SectionConfig config) {
+    if (data_->tabs.empty()) {
+        addTab(std::string());
+        data_->implicitTab = true;
+    }
+    return data_->tabs.front()->addSection(std::move(config));
+}
+
+Section& Window::addSection(std::string title) {
+    SectionConfig config;
+    config.title = std::move(title);
+    return addSection(std::move(config));
+}
+
+Value<int> Window::selectedTab() const {
+    return Value<int>(data_->selected);
+}
+
+void Window::setTitle(std::string title) {
+    data_->config.title = std::move(title);
+}
+
+void Window::setFooter(std::string title, std::string text, ImTextureID image) {
+    data_->config.footerTitle = std::move(title);
+    data_->config.footerText = std::move(text);
+    data_->config.footerImage = image;
+}
+
+void Window::setVisible(bool visible) {
+    data_->config.visible = visible;
+}
+
+void Window::setAccentColor(Color color) {
+    data_->accent = color;
+    data_->customAccent = true;
+}
+
+void Window::setOpacity(float opacity) {
+    data_->config.opacity = std::clamp(opacity, 0.0f, 1.0f);
+}
+
+void Window::setSize(Vec2 size) {
+    data_->size = {size.x, size.y};
+}
+
+void Window::setPosition(Vec2 position) {
+    data_->position = {position.x, position.y};
+    data_->placed = true;
+}
+
+void Window::setColumns(int columns) {
+    data_->config.columns = std::clamp(columns, 1, 4);
+}
+
+void Window::setDraggable(bool draggable) {
+    data_->config.draggable = draggable;
+}
+
+void Window::setResizable(bool resizable) {
+    data_->config.resizable = resizable;
+}
+
+void Window::onClose(std::function<void()> callback) {
+    data_->closed = std::move(callback);
+}
+
+bool Window::visible() const {
+    return data_->config.visible;
+}
+
+Vec2 Window::size() const {
+    return {data_->size.x, data_->size.y};
+}
+
+Vec2 Window::position() const {
+    return {data_->position.x, data_->position.y};
+}
+
+Panel::Panel(std::shared_ptr<WindowData> data) : Group(data->panelBody), window_(std::move(data)) {}
+
+void Panel::setTitle(std::string title) {
+    window_->config.title = std::move(title);
+}
+
+void Panel::setVisible(bool visible) {
+    window_->config.visible = visible;
+}
+
+void Panel::setPosition(Vec2 position) {
+    window_->position = {position.x, position.y};
+    window_->placed = true;
+}
+
+Library::Library() : data_(std::make_shared<LibraryData>()) {}
+
+Library::~Library() {
+    shutdown();
+}
+
+bool Library::initialize(LibraryConfig config) {
+    if (data_->ready || !ImGui::GetCurrentContext())
+        return false;
+    data_->config = std::move(config);
+    data_->fonts = data_->config.fonts;
+    ImGuiIO& io = ImGui::GetIO();
+    if ((!data_->fonts.regular || !data_->fonts.bold) && !io.Fonts->IsBuilt()) {
+        const std::string directory = data_->config.fontDirectory.empty() ? systemFontDirectory() : data_->config.fontDirectory;
+        const float size = std::floor(assets::fontSize * data_->config.scale + 0.5f);
+        if (!directory.empty()) {
+            if (io.Fonts->Fonts.empty())
+                io.Fonts->AddFontDefault();
+            if (!data_->fonts.regular) {
+                data_->fonts.regular = loadFont(directory, assets::regularFontFile, size);
+                data_->ownsRegular = data_->fonts.regular != nullptr;
+            }
+            if (!data_->fonts.bold) {
+                data_->fonts.bold = loadFont(directory, assets::boldFontFile, size);
+                data_->ownsBold = data_->fonts.bold != nullptr;
+            }
+        }
+    }
+    data_->ready = true;
+    return true;
+}
+
+void Library::shutdown() {
+    if (!data_->ready)
+        return;
+    const LibraryConfig kept = data_->config;
+    *data_ = LibraryData();
+    data_->config.theme = kept.theme;
+}
+
+bool Library::initialized() const {
+    return data_->ready;
+}
+
+Window& Library::createWindow(WindowConfig config) {
+    auto window = std::make_shared<WindowData>();
+    window->lib = data_.get();
+    window->size = {config.size.x, config.size.y};
+    window->visibility = config.visible && !config.animated ? 1.0f : 0.0f;
+    window->selected->value = config.selectedTab;
+    window->selected->initial = config.selectedTab;
+    window->shownTab = config.selectedTab;
+    window->config = std::move(config);
+    data_->data.push_back(window);
+    data_->windows.push_back(std::make_unique<Window>(window));
+    return *data_->windows.back();
+}
+
+Panel& Library::createPanel(PanelConfig config) {
+    auto window = std::make_shared<WindowData>();
+    window->lib = data_.get();
+    window->panel = true;
+    window->panelBody = std::make_shared<GroupData>();
+    window->panelBody->registry = data_->registry;
+    window->size = {config.width, 60.0f};
+    window->config.title = std::move(config.title);
+    window->config.position = config.position;
+    window->config.visible = config.visible;
+    window->config.draggable = config.draggable;
+    window->config.resizable = false;
+    window->visibility = config.visible ? 1.0f : 0.0f;
+    data_->data.push_back(window);
+    data_->panels.push_back(std::make_unique<Panel>(window));
+    return *data_->panels.back();
+}
+
+Panel& Library::createKeybindList(PanelConfig config) {
+    Panel& panel = createPanel(std::move(config));
+    GroupData& body = *data_->data.back()->panelBody;
+    auto node = makeNode<Flags, KeybindRowsNode>(body, std::string(), true);
+    node->registry = data_->registry;
+    return panel;
+}
+
+void Library::setWatermark(WatermarkConfig config) {
+    data_->watermark = std::move(config);
+    data_->hasWatermark = true;
+}
+
+void Library::notify(Notification notification) {
+    Toast toast;
+    toast.note = std::move(notification);
+    data_->toasts.push_back(std::move(toast));
+}
+
+Theme& Library::theme() {
+    return data_->config.theme;
+}
+
+const Fonts& Library::fonts() const {
+    return data_->fonts;
+}
+
+void Library::render() {
+    if (!data_->ready || !ImGui::GetCurrentContext())
+        return;
+    LibraryData& lib = *data_;
+    lib.dt = ImGui::GetIO().DeltaTime;
+    lib.time += double(lib.dt);
+    ++lib.frame;
+    if (!lib.dashed) {
+        lib.dashed = true;
+        const float unit = std::floor(lib.config.scale + 0.5f);
+        if (lib.ownsRegular) {
+            ImFont* font = lib.fonts.regular;
+            nudgeGlyph(font, 0x2212, unit, 0.0f);
+            nudgeGlyph(font, '(', -unit, 0.0f);
+            nudgeGlyph(font, ')', -unit, 0.0f);
+            nudgeGlyph(font, '_', -2.0f * unit, 7.0f * unit, unit);
+            nudgeGlyph(font, '.', 0.0f, 2.0f * unit);
+            nudgeGlyph(font, '1', 0.0f, 4.0f * unit);
+            if (font->FindGlyphNoFallback(0x2212))
+                font->AddRemapChar('-', 0x2212);
+        }
+        if (lib.ownsBold && lib.fonts.bold->FindGlyphNoFallback(0x2212)) {
+            nudgeGlyph(lib.fonts.bold, 0x2212, unit, 0.0f);
+            nudgeGlyph(lib.fonts.bold, '@', -unit, 0.0f);
+            lib.fonts.bold->AddRemapChar('-', 0x2212);
+        }
+    }
+    updateBindings(lib);
+    for (std::size_t i = 0; i < lib.data.size(); ++i)
+        drawWindow(lib, *lib.data[i]);
+    drawWatermark(lib);
+    drawToasts(lib);
+    drawTooltip(lib);
+    if (lib.frame % 600 == 0)
+        for (auto it = lib.anims.begin(); it != lib.anims.end();)
+            it = lib.frame - it->second.frame > 600 ? lib.anims.erase(it) : std::next(it);
+}
+
+}
